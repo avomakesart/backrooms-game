@@ -40,6 +40,8 @@ export interface BossContext {
   exit(): THREE.Vector3 | null
   /** play a voice line from a world position */
   voice(lines: VoiceLine[], from: THREE.Vector3): void
+  /** centre of the lit refuge if `p` is inside it (restored fuse-box zone) */
+  safeZone(p: THREE.Vector3): THREE.Vector3 | null
 }
 
 export type BossBarTone = "time" | "hp" | "exit"
@@ -614,6 +616,14 @@ export class Grin extends Boss {
       if (this.dir.lengthSq() > 1e-4) this.pos.addScaledVector(this.dir.normalize(), dt * speed)
     }
 
+    // the restored zone is too bright for it — it hangs at the edge
+    const refuge = ctx.safeZone(this.pos)
+    if (refuge) {
+      this.dir.set(this.pos.x - refuge.x, 0, this.pos.z - refuge.z)
+      if (this.dir.lengthSq() < 1e-4) this.dir.set(1, 0, 0)
+      this.pos.addScaledVector(this.dir.normalize(), dt * 3.5)
+    }
+
     if (this.hp <= 0) {
       this.dying = 0.0001
       ctx.audio.shriek()
@@ -622,7 +632,7 @@ export class Grin extends Boss {
       return
     }
 
-    if (dist < 1.1) {
+    if (dist < 1.1 && !refuge) {
       ctx.damagePlayer(30, this.pos)
       ctx.audio.giggle()
       this.blink()
@@ -829,6 +839,14 @@ export class StretchedMan extends Boss {
     this.head.rotation.z = 0.35 + this.twitch * 0.5 * Math.sin(t * 60)
     this.armL.rotation.x = Math.sin(t * 0.3) * 0.03
     this.armR.rotation.x = -Math.sin(t * 0.3) * 0.03 + this.twitch * 0.2
+  }
+
+  /** a wrong code at the keypad: it heard that, and it's suddenly much closer */
+  alert() {
+    this.teleportTimer = 6
+    this.placeNearPlayer(2, 3)
+    this.ctx.audio.distantFootstep()
+    this.ctx.fx({ glitch: 0.8 })
   }
 
   hud(): BossHud {

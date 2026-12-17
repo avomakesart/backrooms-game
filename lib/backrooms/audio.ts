@@ -658,6 +658,94 @@ export class AudioEngine {
     }
   }
 
+  // ---------- puzzle sfx ----------
+
+  /** Short keypad / switch beep. */
+  keyBeep() {
+    if (!this.ctx) return
+    const ctx = this.ctx
+    const now = ctx.currentTime
+    const g = ctx.createGain()
+    g.gain.setValueAtTime(0.035, now)
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.08)
+    g.connect(this.master!)
+    const o = ctx.createOscillator()
+    o.type = "square"
+    o.frequency.value = 1320
+    o.connect(g)
+    o.start(now)
+    o.stop(now + 0.09)
+  }
+
+  /** Harsh error buzzer — loud on purpose. */
+  buzzer() {
+    if (!this.ctx) return
+    const ctx = this.ctx
+    const now = ctx.currentTime
+    const g = ctx.createGain()
+    g.gain.setValueAtTime(0, now)
+    g.gain.linearRampToValueAtTime(0.09, now + 0.01)
+    g.gain.setValueAtTime(0.09, now + 0.55)
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.7)
+    g.connect(this.master!)
+    g.connect(this.reverbSend!)
+    for (const f of [110, 116]) {
+      const o = ctx.createOscillator()
+      o.type = "sawtooth"
+      o.frequency.value = f
+      o.connect(g)
+      o.start(now)
+      o.stop(now + 0.72)
+    }
+  }
+
+  /** Lock releases: two rising tones and a heavy clunk. */
+  unlock() {
+    if (!this.ctx) return
+    const ctx = this.ctx
+    const now = ctx.currentTime
+    ;[880, 1320].forEach((f, i) => {
+      const t0 = now + i * 0.12
+      const g = ctx.createGain()
+      g.gain.setValueAtTime(0.04, t0)
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.2)
+      g.connect(this.master!)
+      const o = ctx.createOscillator()
+      o.type = "sine"
+      o.frequency.value = f
+      o.connect(g)
+      o.start(t0)
+      o.stop(t0 + 0.22)
+    })
+    setTimeout(() => this.thump(), 300)
+  }
+
+  /** Breaker thrown: clunk, then the hum of every tube in the zone spinning up. */
+  powerUp() {
+    if (!this.ctx) return
+    const ctx = this.ctx
+    const now = ctx.currentTime
+    this.thump()
+    const g = ctx.createGain()
+    g.gain.setValueAtTime(0, now + 0.2)
+    g.gain.linearRampToValueAtTime(0.08, now + 1.4)
+    g.gain.exponentialRampToValueAtTime(0.001, now + 3.2)
+    g.connect(this.master!)
+    g.connect(this.reverbSend!)
+    const o = ctx.createOscillator()
+    o.type = "sawtooth"
+    o.frequency.setValueAtTime(30, now + 0.2)
+    o.frequency.exponentialRampToValueAtTime(120, now + 1.4)
+    const f = ctx.createBiquadFilter()
+    f.type = "lowpass"
+    f.frequency.value = 900
+    o.connect(f)
+    f.connect(g)
+    o.start(now + 0.2)
+    o.stop(now + 3.3)
+    for (let i = 0; i < 6; i++) setTimeout(() => this.flickerPop(), 250 + i * 140 + Math.random() * 80)
+  }
+
   /** Two quick gulps — drinking almond water. */
   drink() {
     if (!this.ctx) return

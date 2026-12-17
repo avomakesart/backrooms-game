@@ -3,6 +3,7 @@
 // only means adding another implementation (likely async — see note below).
 
 import { isDifficulty, type Difficulty } from "./difficulty"
+import { isPuzzleState, type PuzzleState } from "./puzzle"
 
 export const SAVE_VERSION = 1
 
@@ -25,6 +26,8 @@ export interface SaveData {
   /** keys of consumed pickups (almond water) */
   pickups: string[]
   difficulty: Difficulty
+  /** fuse box / exit code progress; null for saves from before puzzles existed */
+  puzzle: PuzzleState | null
 }
 
 export interface SaveStore {
@@ -71,6 +74,7 @@ export function parseSave(raw: unknown): SaveData | null {
     // optional: saves from before pickups existed simply have none consumed
     // saves from before difficulty existed were Normal
     difficulty: isDifficulty(d.difficulty) ? d.difficulty : "normal",
+    puzzle: isPuzzleState(d.puzzle) ? d.puzzle : null,
     pickups: Array.isArray(d.pickups) ? d.pickups.filter((k): k is string => typeof k === "string").slice(0, 5000) : [],
   }
 }

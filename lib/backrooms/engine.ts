@@ -13,6 +13,15 @@ import { SAVE_VERSION, type SaveData } from "./save"
 import { PropFactory, clearPropCache, getCellProps } from "./props"
 import { DIFFICULTIES, type Difficulty, type DifficultyParams } from "./difficulty"
 import type { VoiceLine } from "./voices"
+import {
+  FUSES_NEEDED,
+  ZONE_RADIUS,
+  knownDigits,
+  layoutPuzzle,
+  makeCode,
+  type ExitCode,
+  type PuzzleState,
+} from "./puzzle"
 import { lineOfSight, pickReachableCell } from "./nav"
 import { Boss, Grin, Howler, StretchedMan, type BossContext, type BossHud } from "./bosses"
 
@@ -44,7 +53,15 @@ export interface HudState {
   boss: BossHud | null
   objective: string
   hint: string | null
+  /** exit code digits the player has found (null = unknown) */
+  code: (number | null)[]
+  fuses: { have: number; total: number; restored: boolean } | null
+  /** context action near an interactable (E on desktop, USE button on touch) */
+  prompt: string | null
+  keypad: { entry: string; status: KeypadStatus } | null
 }
+
+export type KeypadStatus = "idle" | "wrong" | "ok"
 
 export interface EngineCallbacks {
   onHud?: (s: HudState) => void
@@ -207,6 +224,20 @@ export class BackroomsEngine {
   private difficulty: Difficulty
   private diff: DifficultyParams
   private velocity = new THREE.Vector3()
+  // puzzle
+  private code: ExitCode
+  private puzzle: PuzzleState | null = null
+  private puzzleGroup = new THREE.Group()
+  private fuseMeshes: (THREE.Object3D | null)[] = []
+  private boxDisplay: { ctx: CanvasRenderingContext2D; tex: THREE.CanvasTexture; mat: THREE.MeshBasicMaterial } | null =
+    null
+  private bossDarkness = 0
+  private prompt: string | null = null
+  private keypad = { open: false, entry: "", status: "idle" as KeypadStatus, timer: 0 }
+  private exitDoor: THREE.Object3D | null = null
+  private exitLight: THREE.PointLight | null = null
+  private keypadLed: THREE.MeshBasicMaterial | null = null
+  private doorOpen = 0
   private facing = new THREE.Vector3(0, 0, -1)
   private props: PropFactory
   /** almond water already drunk — persisted so it doesn't respawn */
@@ -225,6 +256,7 @@ export class BackroomsEngine {
     this.diff = DIFFICULTIES[this.difficulty]
     // the maze is a pure function of the seed, so it must be set before anything is built
     this.seed = save ? save.seed : (Math.random() * 2 ** 31) | 0
+    this.code = makeCode(this.seed)
     setWorldSeed(this.seed)
     clearMazeCache()
     clearPropCache()
@@ -255,6 +287,10 @@ export class BackroomsEngine {
 
     this.bossCtx = this.makeBossContext()
     if (save) this.restore(save)
+    // new runs (and saves from before puzzles existed) get a fresh fuse box near the player
+    if (!this.puzzle) this.puzzle = this.layoutPuzzleNear(8, 12)
+    this.scene.add(this.puzzleGroup)
+    this.buildPuzzleMeshes()
 
     window.addEventListener("resize", this.handleResize)
   }
@@ -616,7 +652,8 @@ export class BackroomsEngine {
           wallColors.push(wallBaseColor.clone().multiplyScalar(tint))
         } else if ((cx + cy) % 2 === 0 || cell.special) {
           // a light panel over most open cells (checkerboard keeps it from feeling tiled)
-          const dead = (cell.dark && hash2(cx, cy, 404) > 0.35) || hash2(cx, cy, 405) > 0.93
+          const dead =
+            (cell.dark && hash2(cx, cy, 404) > 0.35) || hash2(cx, cy, 405) > 0.93 || this.inBlackout(x, z)
           const rot = hash2(cx, cy, 77) > 0.5 ? Math.PI / 2 : 0
           m.makeRotationY(rot).setPosition(x, WALL_HEIGHT - 0.02, z)
           const c = dead ? new THREE.Color(0x1a1810) : lightColor.clone()
@@ -784,6 +821,11 @@ export class BackroomsEngine {
   // ---------- collision ----------
   private circleBlocked(x: number, z: number): boolean {
     const r = this.radius
+    // a locked exit is solid
+    if (this.exitMesh && !this.exitUnlocked()) {
+      const rr = 0.75 + r
+      if ((x - this.exitPos.x) ** 2 + (z - this.exitPos.z) ** 2 < rr * rr) return true
+    }
     const minC = worldToCell(x - r, z - r)
     const maxC = worldToCell(x + r, z + r)
     for (let cy = minC.cy; cy <= maxC.cy; cy++) {
@@ -846,7 +888,8 @@ export class BackroomsEngine {
         if (distort) this.distortionTarget = Math.max(this.distortionTarget, distort)
         if (shake) this.shake = Math.max(this.shake, shake)
       },
-      setDarkness: (v) => (this.darkness = v),
+      setDarkness: (v) => (this.bossDarkness = v),
+      safeZone: (p) => this.safeZoneAt(p),
       setStatic: (v) => this.audio.setStatic(v),
       event: (l) => this.callbacks.onEvent?.(l),
       diff: this.diff,
@@ -1134,8 +1177,15 @@ export class BackroomsEngine {
     this.audio.tapePickup()
     this.audio.setStatic(0)
     this.glitchTarget = 1
-    this.callbacks.onEvent?.(`tape ${this.tapes}/${TAPES_TOTAL}`)
-    if (this.tapes >= TAPES_TOTAL) this.spawnExit()
+    this.callbacks.onEvent?.(`tape ${this.tapes}/${TAPES_TOTAL} · the label reads ${this.codeString()}`)
+    if (this.tapes >= TAPES_TOTAL) {
+      this.spawnExit()
+      // if the fuse box is somewhere you'll never find it again, the power problem follows you
+      if (this.puzzle && !this.puzzle.restored) {
+        const far = Math.hypot(this.pos.x - this.puzzle.box.x, this.pos.z - this.puzzle.box.z) > 110
+        if (far) this.relocatePuzzle()
+      }
+    }
     this.queueBoss(this.bossForTapes(this.tapes))
     // checkpoint: reloading puts you right before this encounter
     this.emitSave()
@@ -1167,7 +1217,7 @@ export class BackroomsEngine {
         this.callbacks.onBossIntro?.(this.boss.name, this.boss.subtitle)
         this.audio.stinger()
         this.glitchTarget = 1
-        this.objective = this.phase === "final" ? "reach the exit" : "survive"
+        this.objective = this.phase === "final" ? "escape" : "survive"
         this.hint = this.boss.hint
         this.callbacks.onChaseChange?.(true)
       }
@@ -1185,7 +1235,7 @@ export class BackroomsEngine {
         this.phase = "explore"
         this.objective = "find the tapes"
         this.hint = null
-        this.darkness = 0
+        this.bossDarkness = 0
         this.health = Math.min(100, this.health + 35)
         this.tapeSpawnDelay = 4
         this.callbacks.onChaseChange?.(false)
@@ -1246,11 +1296,41 @@ export class BackroomsEngine {
       new THREE.PlaneGeometry(1.12, 2.2),
       new THREE.MeshBasicMaterial({ color: new THREE.Color(4, 4, 3.8), toneMapped: false, side: THREE.DoubleSide }),
     )
-    opening.position.set(0, 1.1, 0)
+    opening.position.set(0, 1.1, -0.04)
     g.add(opening)
     const exitLight = new THREE.PointLight(0xffffff, 30, 18, 1.6)
     exitLight.position.set(0, 1.5, 0.8)
     g.add(exitLight)
+    this.exitLight = exitLight
+    // locked steel door on a hinge, light leaking round its edges
+    const hinge = new THREE.Group()
+    hinge.position.set(-0.56, 0, 0.04)
+    const slab = new THREE.Mesh(
+      new THREE.BoxGeometry(1.1, 2.18, 0.05),
+      new THREE.MeshStandardMaterial({ color: 0x6d6a60, roughness: 0.5, metalness: 0.6 }),
+    )
+    slab.position.set(0.56, 1.1, 0)
+    hinge.add(slab)
+    const handle = new THREE.Mesh(
+      new THREE.BoxGeometry(0.04, 0.2, 0.05),
+      new THREE.MeshStandardMaterial({ color: 0x2a2a28, metalness: 0.8, roughness: 0.3 }),
+    )
+    handle.position.set(0.98, 1.05, 0.05)
+    hinge.add(handle)
+    g.add(hinge)
+    this.exitDoor = hinge
+    // keypad on the frame
+    const pad = new THREE.Mesh(
+      new THREE.BoxGeometry(0.16, 0.24, 0.05),
+      new THREE.MeshStandardMaterial({ color: 0x1c1c1a, roughness: 0.6 }),
+    )
+    pad.position.set(0.8, 1.25, 0.12)
+    g.add(pad)
+    this.keypadLed = new THREE.MeshBasicMaterial({ color: new THREE.Color(3, 0.1, 0.05), toneMapped: false })
+    const led = new THREE.Mesh(new THREE.SphereGeometry(0.015, 8, 8), this.keypadLed)
+    led.position.set(0.8, 1.34, 0.15)
+    g.add(led)
+    if (this.exitUnlocked()) this.doorOpen = 1
     const signMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.25, 2.2, 0.8), toneMapped: false })
     const sign = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.2, 0.06), signMat)
     sign.position.set(0, 2.62, 0)
@@ -1265,12 +1345,323 @@ export class BackroomsEngine {
   }
 
   private checkExit() {
-    if (!this.exitMesh || this.exitFound || this.dead) return
+    if (!this.exitMesh || this.exitFound || this.dead || !this.exitUnlocked()) return
     const d = Math.hypot(this.pos.x - this.exitPos.x, this.pos.z - this.exitPos.z)
     if (d < 1.5) {
       this.exitFound = true
       this.audio.setStatic(0)
       this.callbacks.onExit?.(this.stats())
+    }
+  }
+
+  // ---------- puzzle: fuse box + exit code ----------
+  private inBlackout(x: number, z: number) {
+    const p = this.puzzle
+    return !!p && !p.restored && Math.hypot(x - p.box.x, z - p.box.z) < ZONE_RADIUS
+  }
+
+  private safeZoneAt(pt: THREE.Vector3): THREE.Vector3 | null {
+    const p = this.puzzle
+    if (!p || !p.restored) return null
+    return Math.hypot(pt.x - p.box.x, pt.z - p.box.z) < ZONE_RADIUS ? new THREE.Vector3(p.box.x, 0, p.box.z) : null
+  }
+
+  private exitUnlocked() {
+    // no puzzle (couldn't be laid out) means a plain unlocked exit
+    return !this.puzzle || this.puzzle.unlocked
+  }
+
+  private codeString() {
+    return knownDigits(this.code, this.tapes, !!this.puzzle?.restored)
+      .map((d) => (d === null ? "_" : String(d)))
+      .join(" ")
+  }
+
+  private fusesHave() {
+    return this.puzzle ? this.puzzle.fuses.filter((f) => f.taken).length : 0
+  }
+
+  private layoutPuzzleNear(minSteps: number, maxSteps: number) {
+    return layoutPuzzle(worldToCell(this.pos.x, this.pos.z), minSteps, maxSteps, this.rng)
+  }
+
+  /** Move the whole fuse puzzle near the player, keeping how many fuses were found. */
+  private relocatePuzzle() {
+    const have = this.fusesHave()
+    const fresh = this.layoutPuzzleNear(5, 9)
+    if (!fresh) return
+    fresh.fuses.forEach((f, i) => (f.taken = i < have))
+    this.puzzle = fresh
+    this.buildPuzzleMeshes()
+    this.rebuildChunks()
+    this.callbacks.onEvent?.("the power hums somewhere close")
+  }
+
+  private rebuildChunks() {
+    for (const chunk of this.chunks.values()) this.disposeChunk(chunk)
+    this.chunks.clear()
+    this.currentChunk = { cx: Infinity, cy: Infinity }
+  }
+
+  private buildPuzzleMeshes() {
+    // clear previous
+    for (const child of [...this.puzzleGroup.children]) {
+      this.puzzleGroup.remove(child)
+      child.traverse((o) => {
+        const m = o as THREE.Mesh
+        m.geometry?.dispose()
+        const mats = ([] as THREE.Material[]).concat((m.material as THREE.Material | THREE.Material[]) ?? [])
+        for (const mat of mats) {
+          ;(mat as THREE.MeshBasicMaterial).map?.dispose()
+          mat.dispose()
+        }
+      })
+    }
+    this.fuseMeshes = []
+    this.boxDisplay = null
+    const p = this.puzzle
+    if (!p) return
+
+    // ---- fuse box on the wall ----
+    const box = new THREE.Group()
+    const front = this.canvas(128, 192)
+    {
+      const ctx = front.ctx
+      ctx.fillStyle = "#77786f"
+      ctx.fillRect(0, 0, 128, 192)
+      for (let i = 0; i < 600; i++) {
+        ctx.fillStyle = `rgba(60,45,30,${Math.random() * 0.15})`
+        ctx.fillRect(Math.random() * 128, Math.random() * 192, 2, 2)
+      }
+      // warning sticker
+      ctx.fillStyle = "#e6b81e"
+      ctx.beginPath()
+      ctx.moveTo(64, 104)
+      ctx.lineTo(92, 152)
+      ctx.lineTo(36, 152)
+      ctx.closePath()
+      ctx.fill()
+      ctx.fillStyle = "#111"
+      ctx.font = "bold 30px sans-serif"
+      ctx.textAlign = "center"
+      ctx.fillText("!", 64, 146)
+      ctx.font = "bold 11px monospace"
+      ctx.fillText("PANEL B-0", 64, 176)
+      ctx.strokeStyle = "rgba(0,0,0,0.4)"
+      ctx.lineWidth = 4
+      ctx.strokeRect(2, 2, 124, 188)
+    }
+    const frontTex = new THREE.CanvasTexture(front.c)
+    frontTex.colorSpace = THREE.SRGBColorSpace
+    const cabinet = new THREE.Mesh(
+      new THREE.BoxGeometry(0.5, 0.75, 0.16),
+      [
+        ...Array(4).fill(new THREE.MeshStandardMaterial({ color: 0x6a6b63, roughness: 0.6, metalness: 0.5 })),
+        new THREE.MeshStandardMaterial({ map: frontTex, roughness: 0.6, metalness: 0.4 }),
+        new THREE.MeshStandardMaterial({ color: 0x6a6b63 }),
+      ],
+    )
+    cabinet.position.set(0, 1.45, 0.08)
+    box.add(cabinet)
+    // three fuse sockets; filled once power is restored
+    for (let i = 0; i < FUSES_NEEDED; i++) {
+      const sock = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.03, 0.03, 0.06, 8),
+        new THREE.MeshStandardMaterial({
+          color: p.restored ? 0xe8e0c8 : 0x111111,
+          emissive: p.restored ? 0x6a3000 : 0x000000,
+        }),
+      )
+      sock.rotation.x = Math.PI / 2
+      sock.position.set(-0.12 + i * 0.12, 1.66, 0.17)
+      box.add(sock)
+    }
+    // the display that shows the last digit once powered
+    const disp = this.canvas(256, 80)
+    const dispTex = new THREE.CanvasTexture(disp.c)
+    dispTex.colorSpace = THREE.SRGBColorSpace
+    const dispMat = new THREE.MeshBasicMaterial({ map: dispTex, toneMapped: false })
+    const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.36, 0.11), dispMat)
+    screen.position.set(0, 1.53, 0.162)
+    box.add(screen)
+    this.boxDisplay = { ctx: disp.ctx, tex: dispTex, mat: dispMat }
+    this.drawBoxDisplay()
+    box.position.set(p.box.x, 0, p.box.z)
+    box.rotation.y = Math.atan2(p.box.nx, p.box.nz)
+    this.puzzleGroup.add(box)
+
+    // ---- fuses on the floor ----
+    const fuseBody = new THREE.CylinderGeometry(0.028, 0.028, 0.11, 10)
+    const fuseCap = new THREE.CylinderGeometry(0.032, 0.032, 0.025, 10)
+    const ceramic = new THREE.MeshStandardMaterial({ color: 0xf1ead8, emissive: 0x5a2a00, roughness: 0.4 })
+    const metal = new THREE.MeshStandardMaterial({ color: 0xb0a070, metalness: 0.9, roughness: 0.3 })
+    for (const f of p.fuses) {
+      if (f.taken) {
+        this.fuseMeshes.push(null)
+        continue
+      }
+      const g = new THREE.Group()
+      const body = new THREE.Mesh(fuseBody, ceramic)
+      g.add(body)
+      for (const y of [-0.065, 0.065]) {
+        const cap = new THREE.Mesh(fuseCap, metal)
+        cap.position.y = y
+        g.add(cap)
+      }
+      g.rotation.z = Math.PI / 2
+      g.position.set(f.x, 0.04, f.z)
+      this.puzzleGroup.add(g)
+      this.fuseMeshes.push(g)
+    }
+  }
+
+  private drawBoxDisplay() {
+    const d = this.boxDisplay
+    if (!d || !this.puzzle) return
+    const ctx = d.ctx
+    ctx.fillStyle = "#050605"
+    ctx.fillRect(0, 0, 256, 80)
+    if (this.puzzle.restored) {
+      // only the box's own digit is shown, in its position
+      const pos = this.code.order[3]
+      ctx.font = "bold 54px monospace"
+      ctx.textAlign = "center"
+      ctx.textBaseline = "middle"
+      for (let i = 0; i < 4; i++) {
+        ctx.fillStyle = i === pos ? "#ff3b2a" : "rgba(255,59,42,0.15)"
+        ctx.fillText(i === pos ? String(this.code.digits[pos]) : "8", 40 + i * 58, 42)
+      }
+      d.mat.color.setScalar(2.2)
+    } else {
+      d.mat.color.setScalar(1)
+    }
+    d.tex.needsUpdate = true
+  }
+
+  private restorePower() {
+    const p = this.puzzle
+    if (!p || p.restored) return
+    p.restored = true
+    this.audio.powerUp()
+    this.globalFlicker = 1.4
+    this.glitchTarget = Math.max(this.glitchTarget, 0.4)
+    this.buildPuzzleMeshes()
+    this.rebuildChunks()
+    this.callbacks.onEvent?.(`power restored · the display reads ${this.codeString()}`)
+    this.emitSave()
+  }
+
+  /** E / USE: fuse box, keypad. */
+  interact() {
+    if (this.dead || this.paused) return
+    if (this.keypad.open) {
+      this.closeKeypad()
+      return
+    }
+    const p = this.puzzle
+    if (p && !p.restored && Math.hypot(this.pos.x - p.box.x, this.pos.z - p.box.z) < 1.9) {
+      if (this.fusesHave() >= FUSES_NEEDED) this.restorePower()
+      else {
+        this.audio.buzzer()
+        this.callbacks.onEvent?.(`it needs ${FUSES_NEEDED} fuses · you have ${this.fusesHave()}`)
+      }
+      return
+    }
+    if (this.exitMesh && !this.exitUnlocked() && this.nearExit(2.3)) {
+      this.keypad = { open: true, entry: "", status: "idle", timer: 0 }
+      this.audio.keyBeep()
+    }
+  }
+
+  private nearExit(r: number) {
+    return !!this.exitMesh && Math.hypot(this.pos.x - this.exitPos.x, this.pos.z - this.exitPos.z) < r
+  }
+
+  keypadPress(digit: number) {
+    const k = this.keypad
+    if (!k.open || k.status !== "idle" || k.entry.length >= 4) return
+    k.entry += String(digit)
+    this.audio.keyBeep()
+    if (k.entry.length === 4) this.submitCode()
+  }
+
+  keypadBackspace() {
+    if (this.keypad.open && this.keypad.status === "idle") this.keypad.entry = this.keypad.entry.slice(0, -1)
+  }
+
+  closeKeypad() {
+    this.keypad.open = false
+  }
+
+  private submitCode() {
+    const k = this.keypad
+    if (k.entry === this.code.digits.join("")) {
+      k.status = "ok"
+      k.timer = 1.1
+      if (this.puzzle) this.puzzle.unlocked = true
+      this.audio.unlock()
+      this.keypadLed?.color.setRGB(0.1, 3, 0.4)
+      this.callbacks.onEvent?.("unlocked")
+      this.emitSave()
+    } else {
+      k.status = "wrong"
+      k.timer = 0.9
+      this.audio.buzzer()
+      this.glitchTarget = Math.max(this.glitchTarget, 0.6)
+      // wrong codes are loud
+      const pen = this.diff.wrongCode
+      if (pen !== "none" && this.boss instanceof StretchedMan) this.boss.alert()
+      if (pen === "hurt") this.damage(15, this.exitPos)
+    }
+  }
+
+  private updatePuzzle(dt: number, t: number) {
+    const p = this.puzzle
+    this.prompt = null
+    if (!p) return
+
+    // fuses
+    p.fuses.forEach((f, i) => {
+      const mesh = this.fuseMeshes[i]
+      if (f.taken || !mesh) return
+      mesh.position.y = 0.04 + Math.sin(t * 2.5 + i) * 0.01
+      mesh.rotation.y += dt * 0.6
+      if ((this.pos.x - f.x) ** 2 + (this.pos.z - f.z) ** 2 < 1.1 * 1.1) {
+        f.taken = true
+        this.puzzleGroup.remove(mesh)
+        this.fuseMeshes[i] = null
+        this.audio.metallic()
+        this.audio.keyBeep()
+        this.callbacks.onEvent?.(`fuse ${this.fusesHave()}/${FUSES_NEEDED}`)
+      }
+    })
+
+    // keypad result timers
+    const k = this.keypad
+    if (k.open && k.status !== "idle") {
+      k.timer -= dt
+      if (k.timer <= 0) {
+        if (k.status === "ok") k.open = false
+        k.status = "idle"
+        k.entry = ""
+      }
+    }
+
+    // door swings open once unlocked
+    if (this.exitDoor) {
+      const target = this.exitUnlocked() ? 1 : 0
+      this.doorOpen += (target - this.doorOpen) * Math.min(1, dt * 2.5)
+      this.exitDoor.rotation.y = -this.doorOpen * 1.9
+      if (this.exitLight) this.exitLight.intensity = 6 + this.doorOpen * 16
+    }
+
+    // prompts
+    const dBox = Math.hypot(this.pos.x - p.box.x, this.pos.z - p.box.z)
+    if (!p.restored && dBox < 1.9) {
+      this.prompt =
+        this.fusesHave() >= FUSES_NEEDED ? "insert fuses" : `fuse box · ${this.fusesHave()}/${FUSES_NEEDED} fuses`
+    } else if (this.exitMesh && !this.exitUnlocked() && !k.open && this.nearExit(2.3)) {
+      this.prompt = "use keypad"
     }
   }
 
@@ -1327,6 +1718,8 @@ export class BackroomsEngine {
     if (this.keys.has("a") || this.keys.has("arrowleft")) strafe -= 1
     if (Math.abs(this.touchMove.y) > 0.05) forward += -this.touchMove.y
     if (Math.abs(this.touchMove.x) > 0.05) strafe += this.touchMove.x
+    // standing at the keypad: hands busy
+    if (this.keypad.open) forward = strafe = 0
     forward = Math.max(-1, Math.min(1, forward))
     strafe = Math.max(-1, Math.min(1, strafe))
 
@@ -1411,6 +1804,18 @@ export class BackroomsEngine {
   }
 
   private updateLights(dt: number, t: number) {
+    // darkness = the Grin's, or the blacked-out fuse-box zone; a restored zone is a refuge from both
+    const z = this.puzzle
+    const dz = z ? Math.hypot(this.pos.x - z.box.x, this.pos.z - z.box.z) : Infinity
+    if (z && !z.restored) {
+      const zoneDark = THREE.MathUtils.clamp((ZONE_RADIUS + 4 - dz) / 8, 0, 1) * 0.92
+      this.darkness = Math.max(this.bossDarkness, zoneDark)
+    } else if (z && dz < ZONE_RADIUS) {
+      this.darkness = this.bossDarkness * 0.15
+    } else {
+      this.darkness = this.bossDarkness
+    }
+
     // global dim from the Grin + random "the lights" events
     this.globalFlicker = Math.max(0, this.globalFlicker - dt)
     const gf = this.globalFlicker > 0 && Math.sin(t * 40) > 0 ? 0.25 : 1
@@ -1473,6 +1878,7 @@ export class BackroomsEngine {
       exit: this.exitMesh ? { x: this.exitPos.x, z: this.exitPos.z } : null,
       pickups: [...this.collected],
       difficulty: this.difficulty,
+      puzzle: this.puzzle ? structuredClone(this.puzzle) : null,
       time: this.playTime,
       distance: this.totalDistance,
     }
@@ -1490,6 +1896,7 @@ export class BackroomsEngine {
     this.playTime = d.time
     this.totalDistance = d.distance
     this.collected = new Set(d.pickups)
+    this.puzzle = d.puzzle ? structuredClone(d.puzzle) : null
     if (d.exit) this.spawnExit(d.exit)
     if (d.phase === "explore") {
       if (d.tape) this.spawnTape(d.tape)
@@ -1517,7 +1924,23 @@ export class BackroomsEngine {
     if (this.hudTimer > 0) return
     this.hudTimer = 0.1
     let signal: HudState["signal"] = null
-    const target = this.tape ? this.tapePos : this.phase === "final" && this.exitMesh ? this.exitPos : null
+    // what the signal finder points at: tape → (final) fuses → fuse box → exit
+    let target: { x: number; z: number } | null = this.tape ? this.tapePos : null
+    const pz = this.puzzle
+    if (!target && this.phase === "final") {
+      if (pz && !pz.restored) {
+        if (this.fusesHave() < FUSES_NEEDED) {
+          let best = Infinity
+          for (const f of pz.fuses) {
+            const d = f.taken ? Infinity : Math.hypot(f.x - this.pos.x, f.z - this.pos.z)
+            if (d < best) {
+              best = d
+              target = f
+            }
+          }
+        } else target = pz.box
+      } else if (this.exitMesh) target = this.exitPos
+    }
     if (target) {
       const dx = target.x - this.pos.x
       const dz = target.z - this.pos.z
@@ -1536,9 +1959,21 @@ export class BackroomsEngine {
       tapesTotal: TAPES_TOTAL,
       signal,
       boss: this.boss ? this.boss.hud() : null,
-      objective: this.objective,
+      objective: this.objectiveText(),
       hint: this.hint,
+      code: knownDigits(this.code, this.tapes, !!pz?.restored),
+      fuses: pz ? { have: this.fusesHave(), total: FUSES_NEEDED, restored: pz.restored } : null,
+      prompt: this.prompt,
+      keypad: this.keypad.open ? { entry: this.keypad.entry, status: this.keypad.status } : null,
     })
+  }
+
+  private objectiveText() {
+    if (this.phase !== "final" || this.pendingBoss) return this.objective
+    const p = this.puzzle
+    if (p && !p.restored) return this.fusesHave() < FUSES_NEEDED ? "find the fuses" : "restore the power"
+    if (!this.exitUnlocked()) return "unlock the exit"
+    return "get out"
   }
 
   private loop = () => {
@@ -1556,6 +1991,7 @@ export class BackroomsEngine {
       this.updateEntity(dt)
       this.updateObjective(dt, t)
       this.updatePickups(t)
+      this.updatePuzzle(dt, t)
       this.updateEvents(dt)
       this.autosaveTimer -= dt
       if (this.autosaveTimer <= 0) this.emitSave()
@@ -1635,6 +2071,12 @@ export class BackroomsEngine {
 
   onKeyDown = (e: KeyboardEvent) => {
     const k = e.key.toLowerCase()
+    if (this.keypad.open && !e.repeat) {
+      if (/^[0-9]$/.test(k)) return this.keypadPress(Number(k))
+      if (k === "backspace") return this.keypadBackspace()
+      if (k === "e" || k === "q") return this.closeKeypad()
+    }
+    if (k === "e" && !e.repeat) this.interact()
     if (k === "f" && !e.repeat) this.toggleFlashlight()
     this.keys.add(k === " " ? "space" : k)
   }

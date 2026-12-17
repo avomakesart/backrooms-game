@@ -21,7 +21,15 @@ interface GameCanvasProps {
   onOpenSettings: () => void
 }
 
-export function GameCanvas({ settings, initialSave, difficulty, onExit, onDeath, onQuit, onOpenSettings }: GameCanvasProps) {
+export function GameCanvas({
+  settings,
+  initialSave,
+  difficulty,
+  onExit,
+  onDeath,
+  onQuit,
+  onOpenSettings,
+}: GameCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const engineRef = useRef<BackroomsEngine | null>(null)
   const [locked, setLocked] = useState(false)
@@ -161,12 +169,26 @@ export function GameCanvas({ settings, initialSave, difficulty, onExit, onDeath,
   const handleSprint = useCallback((v: boolean) => engineRef.current?.setSprint(v), [])
   const handleCrouch = useCallback((v: boolean) => engineRef.current?.setCrouch(v), [])
   const handleFlashlight = useCallback(() => engineRef.current?.toggleFlashlight(), [])
+  const handleUse = useCallback(() => engineRef.current?.interact(), [])
+  const handleKeypadDigit = useCallback((d: number) => engineRef.current?.keypadPress(d), [])
+  const handleKeypadBack = useCallback(() => engineRef.current?.keypadBackspace(), [])
+  const handleKeypadClose = useCallback(() => engineRef.current?.closeKeypad(), [])
 
   return (
     <div className="fixed inset-0 bg-black">
       <div ref={containerRef} className="absolute inset-0 cursor-none" />
 
-      <Hud state={hud} chasing={chasing} hurtFlash={hurtFlash} bossIntro={bossIntro} />
+      <Hud
+        state={hud}
+        chasing={chasing}
+        hurtFlash={hurtFlash}
+        bossIntro={bossIntro}
+        isTouch={isTouch}
+        onUse={handleUse}
+        onKeypadDigit={handleKeypadDigit}
+        onKeypadBack={handleKeypadBack}
+        onKeypadClose={handleKeypadClose}
+      />
 
       {eventText && (
         <div className="vhs-text pointer-events-none absolute bottom-24 left-1/2 z-30 -translate-x-1/2 font-mono text-sm uppercase tracking-[0.3em] text-amber-100/50">

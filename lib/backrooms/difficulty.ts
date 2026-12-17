@@ -23,6 +23,8 @@ export interface DifficultyParams {
   reaction: number
   /** enables predictive / flanking / ambush behaviour in the bosses */
   smart: boolean
+  /** what a wrong exit code costs: nothing / the Stretched Man comes / it also hurts */
+  wrongCode: "none" | "alert" | "hurt"
 }
 
 export const DIFFICULTIES: Record<Difficulty, DifficultyParams> = {
@@ -39,6 +41,7 @@ export const DIFFICULTIES: Record<Difficulty, DifficultyParams> = {
     almondHeal: 35,
     reaction: 1.4,
     smart: false,
+    wrongCode: "none",
   },
   normal: {
     label: "Normal",
@@ -53,6 +56,7 @@ export const DIFFICULTIES: Record<Difficulty, DifficultyParams> = {
     almondHeal: 25,
     reaction: 1,
     smart: false,
+    wrongCode: "alert",
   },
   nightmare: {
     label: "Nightmare",
@@ -67,6 +71,7 @@ export const DIFFICULTIES: Record<Difficulty, DifficultyParams> = {
     almondHeal: 20,
     reaction: 0.7,
     smart: true,
+    wrongCode: "hurt",
   },
 }
 

@@ -7,9 +7,24 @@ interface HudProps {
   chasing: boolean
   hurtFlash: number
   bossIntro: { name: string; subtitle: string } | null
+  isTouch: boolean
+  onUse: () => void
+  onKeypadDigit: (d: number) => void
+  onKeypadBack: () => void
+  onKeypadClose: () => void
 }
 
-export function Hud({ state, chasing, hurtFlash, bossIntro }: HudProps) {
+export function Hud({
+  state,
+  chasing,
+  hurtFlash,
+  bossIntro,
+  isTouch,
+  onUse,
+  onKeypadDigit,
+  onKeypadBack,
+  onKeypadClose,
+}: HudProps) {
   const health = state?.health ?? 100
   const stamina = state?.stamina ?? 100
   const lowHealth = health < 40
@@ -22,9 +37,7 @@ export function Hud({ state, chasing, hurtFlash, bossIntro }: HudProps) {
         style={{
           boxShadow: "inset 0 0 220px 40px rgba(0,0,0,0.85)",
           opacity: chasing ? 1 : 0.6,
-          background: chasing
-            ? "radial-gradient(circle, rgba(120,0,0,0) 45%, rgba(90,0,0,0.35) 100%)"
-            : "none",
+          background: chasing ? "radial-gradient(circle, rgba(120,0,0,0) 45%, rgba(90,0,0,0.35) 100%)" : "none",
         }}
       />
       {lowHealth && (
@@ -60,8 +73,50 @@ export function Hud({ state, chasing, hurtFlash, bossIntro }: HudProps) {
             ))}
           </span>
         </div>
+        <div className="mt-2 flex items-center gap-2">
+          <span className="text-amber-100/45">code</span>
+          <span className="tracking-[0.4em] text-amber-100/80">
+            {(state?.code ?? [null, null, null, null]).map((d) => (d === null ? "_" : d)).join("")}
+          </span>
+        </div>
+        {state?.fuses && (
+          <div className="mt-2 flex items-center gap-2">
+            <span className="text-amber-100/45">fuses</span>
+            <span className={state.fuses.restored ? "text-emerald-200/70" : "text-amber-100/80"}>
+              {state.fuses.restored ? "power on" : `${state.fuses.have}/${state.fuses.total}`}
+            </span>
+          </div>
+        )}
         <div className="mt-2 text-amber-100/45">{state?.objective ?? "find the tapes"}</div>
       </div>
+
+      {/* context prompt */}
+      {state?.prompt && !state.keypad && (
+        <div className="absolute bottom-36 left-1/2 z-40 -translate-x-1/2 font-mono text-xs uppercase tracking-[0.3em] text-amber-100/80">
+          {isTouch ? (
+            <button onClick={onUse} className="border border-amber-100/40 bg-black/40 px-5 py-3 active:bg-amber-100/20">
+              {state.prompt}
+            </button>
+          ) : (
+            <span className="pointer-events-none">
+              <span className="mr-2 border border-amber-100/50 px-1.5 py-0.5">E</span>
+              {state.prompt}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* exit keypad */}
+      {state?.keypad && (
+        <Keypad
+          entry={state.keypad.entry}
+          status={state.keypad.status}
+          isTouch={isTouch}
+          onDigit={onKeypadDigit}
+          onBack={onKeypadBack}
+          onClose={onKeypadClose}
+        />
+      )}
 
       {/* top-right: signal finder */}
       {state?.signal && (
@@ -134,10 +189,68 @@ export function Hud({ state, chasing, hurtFlash, bossIntro }: HudProps) {
           color={state?.flashlight ? "rgba(255,250,220,0.9)" : "rgba(240,225,160,0.35)"}
         />
         <div className="transition-opacity duration-500" style={{ opacity: stamina < 99.5 ? 1 : 0 }}>
-          <Bar label="breath" value={stamina / 100} color={stamina < 25 ? "rgba(220,90,60,0.85)" : "rgba(240,225,160,0.5)"} />
+          <Bar
+            label="breath"
+            value={stamina / 100}
+            color={stamina < 25 ? "rgba(220,90,60,0.85)" : "rgba(240,225,160,0.5)"}
+          />
         </div>
       </div>
     </>
+  )
+}
+
+function Keypad({
+  entry,
+  status,
+  isTouch,
+  onDigit,
+  onBack,
+  onClose,
+}: {
+  entry: string
+  status: "idle" | "wrong" | "ok"
+  isTouch: boolean
+  onDigit: (d: number) => void
+  onBack: () => void
+  onClose: () => void
+}) {
+  const color =
+    status === "ok" ? "text-emerald-300" : status === "wrong" ? "text-red-400 animate-pulse" : "text-amber-100/90"
+  return (
+    <div className="absolute bottom-24 left-1/2 z-50 w-64 -translate-x-1/2 border border-amber-100/25 bg-black/75 p-4 font-mono">
+      <div className={`mb-3 text-center text-3xl tracking-[0.5em] ${color}`}>
+        {Array.from({ length: 4 }, (_, i) => entry[i] ?? "_").join("")}
+      </div>
+      <div className="mb-3 text-center text-[10px] uppercase tracking-[0.3em] text-amber-100/40">
+        {status === "ok" ? "access granted" : status === "wrong" ? "denied" : "enter code"}
+      </div>
+      {isTouch ? (
+        <div className="grid grid-cols-3 gap-2">
+          {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((d) => (
+            <PadKey key={d} label={String(d)} onClick={() => onDigit(d)} />
+          ))}
+          <PadKey label="✕" onClick={onClose} />
+          <PadKey label="0" onClick={() => onDigit(0)} />
+          <PadKey label="⌫" onClick={onBack} />
+        </div>
+      ) : (
+        <div className="text-center text-[10px] uppercase leading-relaxed tracking-[0.2em] text-amber-100/40">
+          type 0–9 · backspace · E to step away
+        </div>
+      )}
+    </div>
+  )
+}
+
+function PadKey({ label, onClick }: { label: string; onClick: () => void }) {
+  return (
+    <button
+      onClick={onClick}
+      className="border border-amber-100/25 py-3 text-lg text-amber-100/80 active:bg-amber-100/20"
+    >
+      {label}
+    </button>
   )
 }
 
@@ -146,7 +259,10 @@ function Bar({ label, value, color }: { label: string; value: number; color: str
     <div className="flex items-center gap-3">
       <span className="w-14">{label}</span>
       <div className="h-1 w-28 overflow-hidden bg-white/10">
-        <div className="h-full transition-[width] duration-150" style={{ width: `${Math.max(0, value) * 100}%`, background: color }} />
+        <div
+          className="h-full transition-[width] duration-150"
+          style={{ width: `${Math.max(0, value) * 100}%`, background: color }}
+        />
       </div>
     </div>
   )
