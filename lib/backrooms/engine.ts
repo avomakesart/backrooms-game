@@ -238,6 +238,9 @@ export class BackroomsEngine {
   private exitLight: THREE.PointLight | null = null
   private keypadLed: THREE.MeshBasicMaterial | null = null
   private doorOpen = 0
+  /** how long the player has hidden in the refuge during the Grin; too long and it kills the breaker */
+  private refugeTime = 0
+  private refugeDown = 0
   private facing = new THREE.Vector3(0, 0, -1)
   private props: PropFactory
   /** almond water already drunk — persisted so it doesn't respawn */
@@ -1362,7 +1365,7 @@ export class BackroomsEngine {
 
   private safeZoneAt(pt: THREE.Vector3): THREE.Vector3 | null {
     const p = this.puzzle
-    if (!p || !p.restored) return null
+    if (!p || !p.restored || this.refugeDown > 0) return null
     return Math.hypot(pt.x - p.box.x, pt.z - p.box.z) < ZONE_RADIUS ? new THREE.Vector3(p.box.x, 0, p.box.z) : null
   }
 
@@ -1655,6 +1658,22 @@ export class BackroomsEngine {
       if (this.exitLight) this.exitLight.intensity = 6 + this.doorOpen * 16
     }
 
+    // hiding from the Grin in the light only works for so long
+    this.refugeDown = Math.max(0, this.refugeDown - dt)
+    if (this.boss instanceof Grin && this.safeZoneAt(this.pos)) {
+      this.refugeTime += dt
+      if (this.refugeTime > 20) {
+        this.refugeTime = 0
+        this.refugeDown = 15
+        this.globalFlicker = 1.2
+        this.audio.buzzer()
+        this.audio.giggle()
+        this.callbacks.onEvent?.("it found the breaker")
+      }
+    } else {
+      this.refugeTime = Math.max(0, this.refugeTime - dt)
+    }
+
     // prompts
     const dBox = Math.hypot(this.pos.x - p.box.x, this.pos.z - p.box.z)
     if (!p.restored && dBox < 1.9) {
@@ -1810,7 +1829,7 @@ export class BackroomsEngine {
     if (z && !z.restored) {
       const zoneDark = THREE.MathUtils.clamp((ZONE_RADIUS + 4 - dz) / 8, 0, 1) * 0.92
       this.darkness = Math.max(this.bossDarkness, zoneDark)
-    } else if (z && dz < ZONE_RADIUS) {
+    } else if (z && dz < ZONE_RADIUS && this.refugeDown <= 0) {
       this.darkness = this.bossDarkness * 0.15
     } else {
       this.darkness = this.bossDarkness
@@ -1960,7 +1979,7 @@ export class BackroomsEngine {
       signal,
       boss: this.boss ? this.boss.hud() : null,
       objective: this.objectiveText(),
-      hint: this.hint,
+      hint: this.boss instanceof Grin && this.safeZoneAt(this.pos) ? "it's waiting outside the light" : this.hint,
       code: knownDigits(this.code, this.tapes, !!pz?.restored),
       fuses: pz ? { have: this.fusesHave(), total: FUSES_NEEDED, restored: pz.restored } : null,
       prompt: this.prompt,

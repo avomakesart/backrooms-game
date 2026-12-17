@@ -116,6 +116,22 @@ export abstract class Boss {
     return false
   }
 
+  /** Place the boss somewhere the player is looking right now, for a reveal. */
+  protected placeInView(minSteps: number, maxSteps: number): boolean {
+    const origin = worldToCell(this.ctx.player.x, this.ctx.player.z)
+    for (let i = 0; i < 16; i++) {
+      const c = pickReachableCell(origin, minSteps, maxSteps, this.ctx.rng)
+      if (!c) return false
+      const { x, z } = cellToWorld(c.cx, c.cy)
+      if (this.ctx.isObserved(new THREE.Vector3(x, 1.6, z))) {
+        this.pos.set(x, 0, z)
+        this.group.position.copy(this.pos)
+        return true
+      }
+    }
+    return false
+  }
+
   dispose() {
     this.ctx.scene.remove(this.group)
     this.group.traverse((o) => {
@@ -532,6 +548,7 @@ export class Grin extends Boss {
   private darkness = 0
   private y = 1.7
   private dodgeSide = 1
+  private catchUpTimer = 6
 
   constructor(ctx: BossContext) {
     super(ctx)
@@ -539,6 +556,8 @@ export class Grin extends Boss {
       map: makeGrinTexture(),
       transparent: true,
       depthWrite: false,
+      // the grin shows through walls (the smoke doesn't) — you always know where it's coming from
+      depthTest: false,
       toneMapped: false,
       color: new THREE.Color(1.6, 1.6, 1.5),
     })
@@ -554,10 +573,12 @@ export class Grin extends Boss {
       this.smoke.push(sm)
       this.group.add(sm)
     }
-    this.face.renderOrder = 2
+    this.face.renderOrder = 10
     this.group.add(this.face)
-    this.placeNearPlayer(5, 7)
+    // it materialises where you're looking
+    if (!this.placeInView(2, 4)) this.placeNearPlayer(3, 5)
     ctx.audio.giggle()
+    ctx.fx({ glitch: 0.8 })
   }
 
   update(dt: number, t: number) {
@@ -608,7 +629,14 @@ export class Grin extends Boss {
       this.burnTime = Math.max(0, this.burnTime - dt * 2)
       this.flinch = Math.max(0, this.flinch - dt * 2)
       // drift through walls toward the player, faster as it gets hurt
-      const speed = (1.5 + (1 - this.hp) * 1.4) * ctx.diff.monsterSpeed
+      const speed = (2.2 + (1 - this.hp) * 1.2) * ctx.diff.monsterSpeed
+      // you can't outrun it: fall too far behind and it's suddenly closer
+      this.catchUpTimer -= dt
+      if (dist > 20 && this.catchUpTimer <= 0) {
+        this.catchUpTimer = 5
+        this.placeNearPlayer(2, 3)
+        ctx.audio.giggle()
+      }
       // smart: it circles round to come at your back
       const tx = ctx.diff.smart && dist > 2.5 ? ctx.player.x - ctx.facing.x * 2.5 : ctx.player.x
       const tz = ctx.diff.smart && dist > 2.5 ? ctx.player.z - ctx.facing.z * 2.5 : ctx.player.z
