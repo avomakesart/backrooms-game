@@ -21,7 +21,12 @@ export const VOICE_LINES: Record<VoiceLine, string> = {
 
 export const VOICE_BASE_URL = "/audio/voices"
 
-export type VoiceManifest = Partial<Record<VoiceLine, string[]>>
+/** looping ambience beds, e.g. murmuring "behind the walls" */
+export type BedId = "murmur"
+
+export type VoiceManifest = Partial<Record<VoiceLine, string[]>> & {
+  beds?: Partial<Record<BedId, string>>
+}
 
 let manifest: Promise<VoiceManifest> | null = null
 
@@ -36,8 +41,15 @@ export function loadVoiceManifest(): Promise<VoiceManifest> {
   return manifest
 }
 
+const SAFE_FILE = /^[\w.-]+$/
+
+export async function bedUrl(id: BedId): Promise<string | null> {
+  const f = (await loadVoiceManifest()).beds?.[id]
+  return typeof f === "string" && SAFE_FILE.test(f) ? `${VOICE_BASE_URL}/${f}` : null
+}
+
 export async function voiceUrls(id: VoiceLine): Promise<string[]> {
   const files = (await loadVoiceManifest())[id]
   if (!Array.isArray(files)) return []
-  return files.filter((f) => typeof f === "string" && /^[\w.-]+$/.test(f)).map((f) => `${VOICE_BASE_URL}/${f}`)
+  return files.filter((f) => typeof f === "string" && SAFE_FILE.test(f)).map((f) => `${VOICE_BASE_URL}/${f}`)
 }

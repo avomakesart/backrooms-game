@@ -1,1 +1,6 @@
-{}
+{
+  "whisper": ["whisper.mp3", "whisper_2.mp3", "whisper_3.mp3"],
+  "beds": {
+    "murmur": "murmur_loop.mp3"
+  }
+}

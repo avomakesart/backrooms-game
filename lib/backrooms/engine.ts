@@ -139,6 +139,8 @@ export class BackroomsEngine {
   private activeFixtures: Fixture[] = []
   private darkness = 0
   private globalFlicker = 0
+  /** seconds left on a "voices behind the walls" swell */
+  private murmurEvent = 0
 
   // world
   private chunks = new Map<string, Chunk>()
@@ -867,6 +869,16 @@ export class BackroomsEngine {
     void this.audio.voice(id, pan, d)
   }
 
+  /** the murmur bed follows whatever is going on: darkness, the final boss, a chase */
+  private updateMurmur(dt: number) {
+    this.murmurEvent = Math.max(0, this.murmurEvent - dt)
+    let level = this.murmurEvent > 0 ? 0.45 : 0
+    level = Math.max(level, this.darkness * 0.75)
+    if (this.boss instanceof StretchedMan) level = Math.max(level, 0.35)
+    if (this.entityActive && this.entityState === "chase") level = Math.max(level, 0.3)
+    this.audio.setMurmur(this.dead ? 0 : level)
+  }
+
   // ---------- health ----------
   private damage(amount: number, _from: THREE.Vector3) {
     if (this.dead) return
@@ -1272,6 +1284,9 @@ export class BackroomsEngine {
         this.globalFlicker = 0.9
         this.glitchTarget = Math.max(this.glitchTarget, 0.5)
         this.audio.flickerPop()
+      } else if (r < 0.27) {
+        // the murmuring behind the walls swells, then fades again
+        this.murmurEvent = 9 + this.rng() * 7
       } else if (r < 0.33) {
         // a voice with nobody behind it
         const a = this.rng() * Math.PI * 2
@@ -1546,6 +1561,7 @@ export class BackroomsEngine {
       if (this.autosaveTimer <= 0) this.emitSave()
     }
     this.updateLights(dt, t)
+    this.updateMurmur(dt)
     this.pushHud(dt)
 
     this.dust.position.set(

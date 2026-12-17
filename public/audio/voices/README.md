@@ -34,6 +34,18 @@ Any line without a recording falls back to synthesized whisper-babble.
 }
 ```
 
+## Ambience beds
+
+Long, continuous recordings (a crowd murmur, distant talking) aren't lines —
+they go under `beds` in the manifest and are looped. `murmur` swells during
+random events, in the Grin's darkness, during the Stretched Man and in chases:
+
+```json
+{ "beds": { "murmur": "murmur_loop.mp3" } }
+```
+
+Make loops seamless before adding them (crossfade the end into the start).
+
 ## Recording tips
 
 - **Whisper or speak very softly, close to the mic** (10–15 cm). Calm and flat

@@ -3,7 +3,7 @@
 // can be mixed and modulated in real time. The one exception is optional
 // recorded voice lines (see voices.ts), which fall back to synthesis.
 
-import { voiceUrls, type VoiceLine } from "./voices"
+import { bedUrl, voiceUrls, type VoiceLine } from "./voices"
 
 export class AudioEngine {
   private ctx: AudioContext | null = null
@@ -589,6 +589,75 @@ export class AudioEngine {
     src.stop(t + 0.3)
   }
 
+  // ---------- murmur bed ----------
+
+  private murmur: { gain: GainNode; filter: BiquadFilterNode } | null = null
+  private murmurLoading = false
+  private murmurLevel = -1
+
+  /**
+   * Voices "behind the walls". level 0..1 — also opens up the muffling, so at
+   * high levels it sounds like it's in the room with you. No-op without a recording.
+   */
+  setMurmur(level: number) {
+    if (!this.ctx) return
+    level = Math.max(0, Math.min(1, level))
+    if (!this.murmur) {
+      if (level > 0 && !this.murmurLoading) void this.loadMurmur()
+      return
+    }
+    if (Math.abs(level - this.murmurLevel) < 0.01) return
+    this.murmurLevel = level
+    const t = this.ctx.currentTime
+    this.murmur.gain.gain.setTargetAtTime(level * 0.55, t, 0.8)
+    this.murmur.filter.frequency.setTargetAtTime(500 + level * 2200, t, 0.8)
+  }
+
+  private async loadMurmur() {
+    this.murmurLoading = true
+    const ctx = this.ctx!
+    try {
+      const url = await bedUrl("murmur")
+      if (!url) return
+      const res = await fetch(url)
+      if (!res.ok) return
+      const buf = await ctx.decodeAudioData(await res.arrayBuffer())
+      if (this.ctx !== ctx || !this.master || !this.reverbSend) return
+      const src = ctx.createBufferSource()
+      src.buffer = buf
+      src.loop = true
+      // skip the MP3 encoder padding at both ends so the loop point is seamless
+      src.loopStart = 0.06
+      src.loopEnd = buf.duration - 0.06
+      const filter = ctx.createBiquadFilter()
+      filter.type = "lowpass"
+      filter.frequency.value = 500
+      const gain = ctx.createGain()
+      gain.gain.value = 0
+      // it drifts slowly from side to side — you can never tell which wall it's behind
+      const pan = ctx.createStereoPanner()
+      const lfo = ctx.createOscillator()
+      lfo.frequency.value = 0.04
+      const lfoDepth = ctx.createGain()
+      lfoDepth.gain.value = 0.7
+      lfo.connect(lfoDepth)
+      lfoDepth.connect(pan.pan)
+      src.connect(filter)
+      filter.connect(gain)
+      gain.connect(pan)
+      pan.connect(this.master)
+      pan.connect(this.reverbSend)
+      src.start(ctx.currentTime, Math.random() * buf.duration * 0.8)
+      lfo.start()
+      this.murmur = { gain, filter }
+      this.murmurLevel = -1
+    } catch {
+      // missing/undecodable — stay silent
+    } finally {
+      this.murmurLoading = false
+    }
+  }
+
   /** Two quick gulps — drinking almond water. */
   drink() {
     if (!this.ctx) return
@@ -795,6 +864,8 @@ export class AudioEngine {
     this.ctx = null
     this.staticGain = null
     this.voiceCache.clear()
+    this.murmur = null
+    this.murmurLevel = -1
     this.voiceLoading.clear()
     this.started = false
   }
