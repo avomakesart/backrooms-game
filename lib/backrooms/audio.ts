@@ -410,6 +410,28 @@ export class AudioEngine {
     o.stop(now + 1.2)
   }
 
+  /** Two quick gulps — drinking almond water. */
+  drink() {
+    if (!this.ctx) return
+    const ctx = this.ctx
+    const now = ctx.currentTime
+    for (const off of [0, 0.28]) {
+      const t0 = now + off
+      const g = ctx.createGain()
+      g.gain.setValueAtTime(0, t0)
+      g.gain.linearRampToValueAtTime(0.08, t0 + 0.02)
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.18)
+      g.connect(this.master!)
+      const o = ctx.createOscillator()
+      o.type = "sine"
+      o.frequency.setValueAtTime(220, t0)
+      o.frequency.exponentialRampToValueAtTime(90, t0 + 0.15)
+      o.connect(g)
+      o.start(t0)
+      o.stop(t0 + 0.2)
+    }
+  }
+
   /** Player takes a hit — crunchy distorted impact. */
   hit() {
     if (!this.ctx) return

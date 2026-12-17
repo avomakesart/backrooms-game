@@ -20,6 +20,8 @@ export interface SaveData {
   exit: { x: number; z: number } | null
   time: number
   distance: number
+  /** keys of consumed pickups (almond water) */
+  pickups: string[]
 }
 
 export interface SaveStore {
@@ -63,6 +65,8 @@ export function parseSave(raw: unknown): SaveData | null {
     exit: d.exit ?? null,
     time: isFiniteNum(d.time) ? d.time : 0,
     distance: isFiniteNum(d.distance) ? d.distance : 0,
+    // optional: saves from before pickups existed simply have none consumed
+    pickups: Array.isArray(d.pickups) ? d.pickups.filter((k): k is string => typeof k === "string").slice(0, 5000) : [],
   }
 }
 

@@ -84,7 +84,7 @@ export function Hud({ state, chasing, hurtFlash, bossIntro }: HudProps) {
           >
             <span className="block h-0 w-0 border-x-[4px] border-b-[9px] border-x-transparent border-b-amber-100/80" />
           </div>
-          <span className="text-amber-100/45">signal</span>
+          <span className="text-amber-100/45">{Math.round(state.signal.distance)} m</span>
         </div>
       )}
 

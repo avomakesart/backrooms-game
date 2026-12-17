@@ -10,6 +10,7 @@ import { AudioEngine } from "./audio"
 import { CELL, WALL_HEIGHT, getCell, isWall, worldToCell, cellToWorld, clearMazeCache, type Theme } from "./maze"
 import { hash2, makeRng, setWorldSeed } from "./rng"
 import { SAVE_VERSION, type SaveData } from "./save"
+import { PropFactory, clearPropCache, getCellProps } from "./props"
 import { lineOfSight, pickReachableCell } from "./nav"
 import { Boss, Grin, Howler, StretchedMan, type BossContext, type BossHud } from "./bosses"
 
@@ -37,7 +38,7 @@ export interface HudState {
   tapes: number
   tapesTotal: number
   /** strength 0..1, angle in radians relative to view (0 = straight ahead, + = right) */
-  signal: { strength: number; angle: number } | null
+  signal: { strength: number; angle: number; distance: number } | null
   boss: BossHud | null
   objective: string
   hint: string | null
@@ -72,6 +73,7 @@ interface Chunk {
   group: THREE.Group
   fixtures: Fixture[]
   flickerPanels: { mesh: THREE.InstancedMesh; index: number; base: THREE.Color; fixture: Fixture }[]
+  pickups: { key: string; obj: THREE.Object3D; x: number; z: number }[]
 }
 
 const THEME_COLORS: Record<Theme, { wall: number; floor: number; ceil: number; light: number; fog: number }> = {
@@ -198,6 +200,10 @@ export class BackroomsEngine {
 
   private bossCtx: BossContext
   private seed: number
+  private props: PropFactory
+  /** almond water already drunk — persisted so it doesn't respawn */
+  private collected = new Set<string>()
+  private tapeStatic: { tex: THREE.CanvasTexture; ctx: CanvasRenderingContext2D } | null = null
   private autosaveTimer = AUTOSAVE_INTERVAL
 
   constructor(
@@ -210,6 +216,7 @@ export class BackroomsEngine {
     this.seed = save ? save.seed : (Math.random() * 2 ** 31) | 0
     setWorldSeed(this.seed)
     clearMazeCache()
+    clearPropCache()
 
     this.container = container
     this.settings = settings
@@ -227,6 +234,7 @@ export class BackroomsEngine {
     this.scene.add(this.camera)
 
     this.buildMaterials()
+    this.props = new PropFactory(Math.min(8, this.renderer.capabilities.getMaxAnisotropy()))
     this.buildLights()
     this.buildDust()
     this.buildEntity()
@@ -632,12 +640,26 @@ export class BackroomsEngine {
       group.add(inst)
     }
 
+    // set dressing
+    const pickups: Chunk["pickups"] = []
+    for (let ly = 0; ly < CHUNK; ly++) {
+      for (let lx = 0; lx < CHUNK; lx++) {
+        for (const spec of getCellProps(startX + lx, startY + ly)) {
+          if (spec.kind === "almond" && this.collected.has(spec.key)) continue
+          const obj = this.props.build(spec)
+          if (!obj) continue
+          group.add(obj)
+          if (spec.kind === "almond") pickups.push({ key: spec.key, obj, x: spec.x, z: spec.z })
+        }
+      }
+    }
+
     if (theme === "tv") this.addTVRoom(group, startX, startY)
     if (theme === "playroom") this.addPlayroom(group, startX, startY)
     if (theme === "pool") this.addPool(group, startX, startY)
 
     this.scene.add(group)
-    return { key: this.chunkKey(ccx, ccy), group, fixtures, flickerPanels }
+    return { key: this.chunkKey(ccx, ccy), group, fixtures, flickerPanels, pickups }
   }
 
   private addTVRoom(group: THREE.Group, sx: number, sy: number) {
@@ -729,11 +751,18 @@ export class BackroomsEngine {
     this.scene.remove(chunk.group)
     chunk.group.traverse((o) => {
       const mesh = o as THREE.Mesh
-      if (mesh.geometry && mesh.geometry !== this.wallGeo && mesh.geometry !== this.panelGeo) mesh.geometry.dispose()
+      if (
+        mesh.geometry &&
+        mesh.geometry !== this.wallGeo &&
+        mesh.geometry !== this.panelGeo &&
+        !this.props.isShared(mesh.geometry)
+      )
+        mesh.geometry.dispose()
       const mat = (mesh as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined
       const shared = [this.wallMat, this.floorMat, this.ceilMat, this.panelMat] as THREE.Material[]
-      if (Array.isArray(mat)) mat.forEach((mm) => !shared.includes(mm) && mm.dispose())
-      else if (mat && !shared.includes(mat)) mat.dispose()
+      const keep = (mm: THREE.Material) => shared.includes(mm) || this.props.isShared(mm)
+      if (Array.isArray(mat)) mat.forEach((mm) => !keep(mm) && mm.dispose())
+      else if (mat && !keep(mat)) mat.dispose()
       if ((o as THREE.InstancedMesh).isInstancedMesh) (o as THREE.InstancedMesh).dispose()
     })
   }
@@ -745,7 +774,15 @@ export class BackroomsEngine {
     const maxC = worldToCell(x + r, z + r)
     for (let cy = minC.cy; cy <= maxC.cy; cy++) {
       for (let cx = minC.cx; cx <= maxC.cx; cx++) {
-        if (!isWall(cx, cy)) continue
+        if (!isWall(cx, cy)) {
+          // solid props (chairs, boxes, cones)
+          for (const p of getCellProps(cx, cy)) {
+            if (p.radius <= 0) continue
+            const rr = p.radius + r
+            if ((x - p.x) ** 2 + (z - p.z) ** 2 < rr * rr) return true
+          }
+          continue
+        }
         const { x: wx, z: wz } = cellToWorld(cx, cy)
         const half = CELL / 2
         const dx = Math.max(Math.abs(x - wx) - half, 0)
@@ -942,6 +979,24 @@ export class BackroomsEngine {
     this.audio.setChase(v)
   }
 
+  // ---------- pickups ----------
+  private updatePickups(t: number) {
+    for (const chunk of this.chunks.values()) {
+      for (let i = chunk.pickups.length - 1; i >= 0; i--) {
+        const p = chunk.pickups[i]
+        // slow bob so bottles catch the eye
+        p.obj.position.y = 0.02 + Math.sin(t * 2 + p.x) * 0.015
+        if ((this.pos.x - p.x) ** 2 + (this.pos.z - p.z) ** 2 > 0.9 * 0.9) continue
+        chunk.group.remove(p.obj)
+        chunk.pickups.splice(i, 1)
+        this.collected.add(p.key)
+        this.health = Math.min(100, this.health + 25)
+        this.audio.drink()
+        this.callbacks.onEvent?.("almond water")
+      }
+    }
+  }
+
   // ---------- tapes / bosses / exit ----------
   private spawnTape(at?: { x: number; z: number }) {
     let x: number
@@ -958,29 +1013,55 @@ export class BackroomsEngine {
       z = w.z + (this.rng() - 0.5) * 1.5
     }
     const g = new THREE.Group()
-    // cassette
+    // an old CRT left on the floor, playing static — visible from far down a corridor
+    const tv = new THREE.Mesh(
+      new THREE.BoxGeometry(0.62, 0.5, 0.52),
+      new THREE.MeshStandardMaterial({ color: 0x24221d, roughness: 0.6 }),
+    )
+    tv.position.y = 0.25
+    g.add(tv)
+    const st = this.canvas(64, 48)
+    const stTex = new THREE.CanvasTexture(st.c)
+    stTex.colorSpace = THREE.SRGBColorSpace
+    this.tapeStatic = { tex: stTex, ctx: st.ctx }
+    this.staticTextures.push(this.tapeStatic)
+    const screen = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.46, 0.35),
+      new THREE.MeshBasicMaterial({ map: stTex, color: new THREE.Color(1.8, 1.8, 2), toneMapped: false }),
+    )
+    screen.position.set(0, 0.27, 0.262)
+    g.add(screen)
+    const tvGlow = new THREE.PointLight(0xbfd0ff, 2.2, 6, 1.8)
+    tvGlow.position.set(0, 0.6, 1.0)
+    g.add(tvGlow)
+    // cassette on top
+    const top = new THREE.Group()
+    top.position.y = 0.5
+    top.rotation.y = 0.35
+    g.add(top)
     const shell = new THREE.Mesh(
       new THREE.BoxGeometry(0.38, 0.05, 0.22),
       new THREE.MeshStandardMaterial({ color: 0x141414, roughness: 0.5 }),
     )
     shell.position.y = 0.025
-    g.add(shell)
+    top.add(shell)
     const label = new THREE.Mesh(
       new THREE.PlaneGeometry(0.26, 0.09),
       new THREE.MeshStandardMaterial({ color: 0xe8e2cc, roughness: 0.9 }),
     )
     label.rotation.x = -Math.PI / 2
     label.position.set(0, 0.051, -0.03)
-    g.add(label)
+    top.add(label)
     this.tapeLed = new THREE.MeshBasicMaterial({ color: 0xff2020, toneMapped: false })
     const led = new THREE.Mesh(new THREE.SphereGeometry(0.03, 8, 8), this.tapeLed)
     led.position.set(0.13, 0.08, 0.07)
-    g.add(led)
+    top.add(led)
     const glow = new THREE.PointLight(0xff3020, 3, 5, 2)
-    glow.position.y = 0.4
+    glow.position.y = 0.9
     g.add(glow)
     g.position.set(x, 0, z)
-    g.rotation.y = this.rng() * Math.PI * 2
+    // screen faces roughly back toward where the player was when it appeared
+    g.rotation.y = Math.atan2(this.pos.x - x, this.pos.z - z) + (this.rng() - 0.5) * 0.8
     this.tape = g
     this.tapePos.copy(g.position)
     this.scene.add(g)
@@ -996,6 +1077,11 @@ export class BackroomsEngine {
     })
     this.tape = null
     this.tapeLed = null
+    if (this.tapeStatic) {
+      this.staticTextures = this.staticTextures.filter((s) => s !== this.tapeStatic)
+      this.tapeStatic.tex.dispose()
+      this.tapeStatic = null
+    }
   }
 
   private collectTape() {
@@ -1073,7 +1159,12 @@ export class BackroomsEngine {
         // blink the record LED, and let static grow as you close in
         const d = Math.hypot(this.tapePos.x - this.pos.x, this.tapePos.z - this.pos.z)
         this.tapeLed?.color.setScalar(0).setRGB(Math.sin(t * 6) > 0 ? 3 : 0.3, 0.05, 0.05)
-        this.tape.rotation.y += dt * 0.2
+        // wandered too far: the signal jumps somewhere closer
+        if (d > 75) {
+          this.removeTape()
+          this.spawnTape()
+          this.callbacks.onEvent?.("the signal moved")
+        }
         this.audio.setStatic(Math.pow(THREE.MathUtils.clamp(1 - d / 30, 0, 1), 2) * 0.7)
         if (d < 1.3) this.collectTape()
       }
@@ -1326,6 +1417,7 @@ export class BackroomsEngine {
       phase: this.phase,
       tape: this.tape ? { x: this.tapePos.x, z: this.tapePos.z } : null,
       exit: this.exitMesh ? { x: this.exitPos.x, z: this.exitPos.z } : null,
+      pickups: [...this.collected],
       time: this.playTime,
       distance: this.totalDistance,
     }
@@ -1342,6 +1434,7 @@ export class BackroomsEngine {
     this.tapes = d.tapes
     this.playTime = d.time
     this.totalDistance = d.distance
+    this.collected = new Set(d.pickups)
     if (d.exit) this.spawnExit(d.exit)
     if (d.phase === "explore") {
       if (d.tape) this.spawnTape(d.tape)
@@ -1377,7 +1470,7 @@ export class BackroomsEngine {
       // camera forward is (-sin yaw, -cos yaw); right is (cos yaw, -sin yaw)
       const fwd = -Math.sin(this.yaw) * dx + -Math.cos(this.yaw) * dz
       const right = Math.cos(this.yaw) * dx - Math.sin(this.yaw) * dz
-      signal = { strength: THREE.MathUtils.clamp(1 - d / 50, 0.05, 1), angle: Math.atan2(right, fwd) }
+      signal = { strength: THREE.MathUtils.clamp(1 - d / 50, 0.05, 1), angle: Math.atan2(right, fwd), distance: d }
     }
     this.callbacks.onHud?.({
       health: this.health,
@@ -1407,6 +1500,7 @@ export class BackroomsEngine {
       this.updateViewInfo()
       this.updateEntity(dt)
       this.updateObjective(dt, t)
+      this.updatePickups(t)
       this.updateEvents(dt)
       this.autosaveTimer -= dt
       if (this.autosaveTimer <= 0) this.emitSave()
@@ -1589,6 +1683,7 @@ export class BackroomsEngine {
     for (const chunk of this.chunks.values()) this.disposeChunk(chunk)
     this.chunks.clear()
     this.textures.forEach((t) => t.dispose())
+    this.props.dispose()
     this.wallGeo.dispose()
     this.panelGeo.dispose()
     this.composer.dispose()
