@@ -1,0 +1,756 @@
+import * as THREE from "three"
+import type { AudioEngine } from "./audio"
+import { worldToCell, cellToWorld } from "./maze"
+import { Navigator, lineOfSight, moveWithWalls, pickReachableCell } from "./nav"
+
+// ---------------------------------------------------------------------------
+// Boss encounters. Each tape the player recovers wakes something up.
+//
+//   1. THE HOWLER        — hunts by sound. Survive until it loses interest.
+//   2. THE GRIN          — lives in the dark it brings. Burn it with the flashlight.
+//   3. THE STRETCHED MAN — only moves when unobserved. Reach the exit.
+// ---------------------------------------------------------------------------
+
+export interface BossContext {
+  scene: THREE.Scene
+  camera: THREE.PerspectiveCamera
+  /** player feet position (y = 0) */
+  player: THREE.Vector3
+  audio: AudioEngine
+  rng: () => number
+  /** 0..1 — how much noise the player is making right now */
+  noise(): number
+  /** true if the point is on screen and not hidden behind a wall */
+  isObserved(p: THREE.Vector3): boolean
+  /** true if the point is inside the lit flashlight cone */
+  inFlashlight(p: THREE.Vector3): boolean
+  damagePlayer(amount: number, from: THREE.Vector3): void
+  fx(o: { glitch?: number; distort?: number; shake?: number }): void
+  setDarkness(v: number): void
+  setStatic(v: number): void
+  event(label: string): void
+}
+
+export type BossBarTone = "time" | "hp" | "exit"
+
+export interface BossHud {
+  name: string
+  label: string
+  value: number // 0..1
+  tone: BossBarTone
+}
+
+export abstract class Boss {
+  readonly group = new THREE.Group()
+  finished = false
+  abstract readonly name: string
+  abstract readonly subtitle: string
+  abstract readonly hint: string
+
+  protected pos = new THREE.Vector3()
+  protected nav = new Navigator(18)
+  protected tmp = new THREE.Vector3()
+  protected dir = new THREE.Vector3()
+
+  constructor(protected ctx: BossContext) {
+    ctx.scene.add(this.group)
+  }
+
+  abstract update(dt: number, t: number): void
+  abstract hud(): BossHud
+
+  protected distToPlayer() {
+    return Math.hypot(this.ctx.player.x - this.pos.x, this.ctx.player.z - this.pos.z)
+  }
+
+  protected faceTowards(x: number, z: number, lerp = 1) {
+    const target = Math.atan2(x - this.pos.x, z - this.pos.z)
+    let d = target - this.group.rotation.y
+    d = Math.atan2(Math.sin(d), Math.cos(d))
+    this.group.rotation.y += d * Math.min(1, lerp)
+  }
+
+  /** Place the boss on a reachable cell `min..max` steps from the player, preferably off-screen. */
+  protected placeNearPlayer(minSteps: number, maxSteps: number): boolean {
+    const origin = worldToCell(this.ctx.player.x, this.ctx.player.z)
+    let fallback: THREE.Vector3 | null = null
+    for (let i = 0; i < 12; i++) {
+      const c = pickReachableCell(origin, minSteps, maxSteps, this.ctx.rng)
+      if (!c) continue
+      const { x, z } = cellToWorld(c.cx, c.cy)
+      const p = new THREE.Vector3(x, 1.4, z)
+      if (!fallback) fallback = p
+      if (!this.ctx.isObserved(p)) {
+        this.pos.set(x, 0, z)
+        this.group.position.copy(this.pos)
+        return true
+      }
+    }
+    if (fallback) {
+      this.pos.set(fallback.x, 0, fallback.z)
+      this.group.position.copy(this.pos)
+      return true
+    }
+    return false
+  }
+
+  dispose() {
+    this.ctx.scene.remove(this.group)
+    this.group.traverse((o) => {
+      const m = o as THREE.Mesh
+      m.geometry?.dispose()
+      const mat = m.material as THREE.Material | THREE.Material[] | undefined
+      if (Array.isArray(mat)) mat.forEach((x) => x.dispose())
+      else if (mat) {
+        const map = (mat as THREE.MeshBasicMaterial).map
+        map?.dispose()
+        mat.dispose()
+      }
+    })
+  }
+}
+
+// small helper: a limb segment whose pivot sits at its top end
+function limb(length: number, radiusTop: number, radiusBottom: number, mat: THREE.Material) {
+  const geo = new THREE.CylinderGeometry(radiusTop, radiusBottom, length, 6)
+  geo.translate(0, -length / 2, 0)
+  return new THREE.Mesh(geo, mat)
+}
+
+// ===========================================================================
+// 1. THE HOWLER
+// ===========================================================================
+
+type HowlerState = "stalk" | "sniff" | "chase" | "windup" | "lunge" | "recover" | "retreat" | "leave"
+
+export class Howler extends Boss {
+  readonly name = "THE HOWLER"
+  readonly subtitle = "it hunts by sound"
+  readonly hint = "walk or crouch to stay quiet · break line of sight"
+
+  private readonly duration = 50
+  private elapsed = 0
+  private state: HowlerState = "stalk"
+  private stateTimer = 0
+  private lastHeard = new THREE.Vector3()
+  private howlTimer = 3
+  private gait = 0
+  private lungeDir = new THREE.Vector3()
+  private legs: { hip: THREE.Object3D; knee: THREE.Object3D; phase: number }[] = []
+  private jaw!: THREE.Mesh
+  private mouthGlow!: THREE.MeshBasicMaterial
+  private body!: THREE.Group
+
+  constructor(ctx: BossContext) {
+    super(ctx)
+    this.build()
+    this.placeNearPlayer(6, 9)
+    this.lastHeard.copy(ctx.player)
+    ctx.audio.howl(1)
+  }
+
+  private build() {
+    const skin = new THREE.MeshStandardMaterial({ color: 0x15120e, roughness: 0.5, metalness: 0.1 })
+    const bone = new THREE.MeshStandardMaterial({ color: 0x2a241c, roughness: 0.8 })
+    this.body = new THREE.Group()
+    this.body.scale.setScalar(1.15)
+    this.group.add(this.body)
+
+    // torso: long, emaciated, arched
+    const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.26, 1.2, 4, 10), skin)
+    torso.rotation.x = Math.PI / 2
+    torso.position.set(0, 1.05, 0)
+    torso.scale.set(0.85, 1, 1.15)
+    this.body.add(torso)
+    // spine ridge
+    for (let i = 0; i < 9; i++) {
+      const v = new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.14, 4), bone)
+      v.position.set(0, 1.32 + Math.sin((i / 8) * Math.PI) * 0.05, -0.65 + i * 0.16)
+      this.body.add(v)
+    }
+    // ribs
+    for (let i = 0; i < 5; i++) {
+      const rib = new THREE.Mesh(new THREE.TorusGeometry(0.27, 0.02, 4, 10, Math.PI), bone)
+      rib.position.set(0, 1.03, 0.05 + i * 0.12)
+      rib.rotation.set(0, Math.PI / 2, Math.PI)
+      rib.scale.set(1, 1.15, 1)
+      this.body.add(rib)
+    }
+
+    // neck + head reaching forward, low
+    const neck = limb(0.6, 0.12, 0.09, skin)
+    neck.position.set(0, 1.15, 0.7)
+    neck.rotation.x = -Math.PI / 2.6
+    this.body.add(neck)
+    const head = new THREE.Group()
+    head.position.set(0, 0.95, 1.25)
+    this.body.add(head)
+    const skull = new THREE.Mesh(new THREE.ConeGeometry(0.15, 0.62, 7), skin)
+    skull.rotation.x = Math.PI / 2
+    skull.position.z = 0.18
+    head.add(skull)
+    this.mouthGlow = new THREE.MeshBasicMaterial({ color: 0x400000, toneMapped: false })
+    const mouth = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.03, 0.45), this.mouthGlow)
+    mouth.position.set(0, -0.06, 0.2)
+    head.add(mouth)
+    this.jaw = new THREE.Mesh(new THREE.ConeGeometry(0.1, 0.5, 6), skin)
+    this.jaw.geometry.translate(0, 0.25, 0)
+    this.jaw.rotation.x = Math.PI / 2
+    this.jaw.position.set(0, -0.08, -0.02)
+    head.add(this.jaw)
+    // a cluster of pale eyes
+    const eyeMat = new THREE.MeshBasicMaterial({ color: 0xf4ecd0, toneMapped: false })
+    for (const [x, y, z] of [
+      [-0.07, 0.05, 0.05],
+      [0.07, 0.05, 0.05],
+      [-0.05, 0.08, -0.06],
+      [0.05, 0.08, -0.06],
+    ]) {
+      const e = new THREE.Mesh(new THREE.SphereGeometry(0.022, 6, 6), eyeMat)
+      e.position.set(x, y, z)
+      head.add(e)
+    }
+
+    // four spindly legs
+    const hips: [number, number, number][] = [
+      [-0.2, 1.0, 0.55],
+      [0.2, 1.0, 0.55],
+      [-0.2, 1.0, -0.6],
+      [0.2, 1.0, -0.6],
+    ]
+    hips.forEach(([x, y, z], i) => {
+      const hip = new THREE.Group()
+      hip.position.set(x, y, z)
+      this.body.add(hip)
+      const upper = limb(0.62, 0.07, 0.04, skin)
+      hip.add(upper)
+      const knee = new THREE.Group()
+      knee.position.y = -0.62
+      hip.add(knee)
+      const lower = limb(0.66, 0.04, 0.02, skin)
+      knee.add(lower)
+      const claw = new THREE.Mesh(new THREE.ConeGeometry(0.035, 0.16, 4), bone)
+      claw.position.set(0, -0.68, 0.05)
+      claw.rotation.x = Math.PI / 2.2
+      knee.add(claw)
+      this.legs.push({ hip, knee, phase: [0, Math.PI, Math.PI * 0.5, Math.PI * 1.5][i] })
+    })
+  }
+
+  private setState(s: HowlerState) {
+    this.state = s
+    this.stateTimer = 0
+  }
+
+  update(dt: number) {
+    const ctx = this.ctx
+    this.elapsed += dt
+    this.stateTimer += dt
+    const dist = this.distToPlayer()
+    const eye = this.tmp.set(this.pos.x, 1.0, this.pos.z)
+    const sees = dist < 16 && lineOfSight(eye, ctx.player)
+    const hearRange = 5 + ctx.noise() * 26
+
+    if (this.elapsed >= this.duration && this.state !== "leave") {
+      this.setState("leave")
+      ctx.audio.howl(0.8)
+      ctx.event("it lost interest")
+    }
+
+    let speed = 0
+    let target: THREE.Vector3 | null = null
+
+    switch (this.state) {
+      case "stalk": {
+        if (sees || dist < hearRange) {
+          this.lastHeard.copy(ctx.player)
+          if (sees && dist < 14) {
+            this.setState("chase")
+            ctx.audio.growl()
+            break
+          }
+        }
+        target = this.lastHeard
+        speed = 3.4
+        if (Math.hypot(this.lastHeard.x - this.pos.x, this.lastHeard.z - this.pos.z) < 1.5) this.setState("sniff")
+        this.howlTimer -= dt
+        if (this.howlTimer <= 0) {
+          this.howlTimer = 9 + ctx.rng() * 6
+          ctx.audio.howl(THREE.MathUtils.clamp(1.4 - dist / 40, 0.25, 1))
+        }
+        break
+      }
+      case "sniff": {
+        if (sees || dist < hearRange) {
+          this.lastHeard.copy(ctx.player)
+          this.setState(sees ? "chase" : "stalk")
+          break
+        }
+        if (this.stateTimer > 1.8) {
+          // it always drifts toward the player's general area
+          const a = ctx.rng() * Math.PI * 2
+          const r = 4 + ctx.rng() * 8
+          this.lastHeard.set(ctx.player.x + Math.cos(a) * r, 0, ctx.player.z + Math.sin(a) * r)
+          this.setState("stalk")
+        }
+        break
+      }
+      case "chase": {
+        target = ctx.player
+        speed = 5.1
+        this.lastHeard.copy(ctx.player)
+        ctx.fx({ distort: 0.5 })
+        if (sees && dist < 3.6) {
+          this.setState("windup")
+          ctx.audio.growl()
+        } else if (!sees && dist > hearRange) {
+          // lost sight and can't hear you
+          if (this.stateTimer > 2.5) this.setState("stalk")
+        } else {
+          this.stateTimer = Math.min(this.stateTimer, 1)
+        }
+        break
+      }
+      case "windup": {
+        this.faceTowards(ctx.player.x, ctx.player.z, dt * 10)
+        if (this.stateTimer > 0.28) {
+          this.lungeDir.set(ctx.player.x - this.pos.x, 0, ctx.player.z - this.pos.z).normalize()
+          this.setState("lunge")
+        }
+        break
+      }
+      case "lunge": {
+        moveWithWalls(this.pos, this.lungeDir, dt * 10.5, 0.45)
+        if (dist < 1.25) {
+          ctx.damagePlayer(34, this.pos)
+          ctx.audio.growl()
+          this.setState("retreat")
+        } else if (this.stateTimer > 0.34) {
+          this.setState("recover")
+        }
+        break
+      }
+      case "recover": {
+        if (this.stateTimer > 1.1) this.setState(sees ? "chase" : "stalk")
+        break
+      }
+      case "retreat": {
+        this.dir.set(this.pos.x - ctx.player.x, 0, this.pos.z - ctx.player.z).normalize()
+        moveWithWalls(this.pos, this.dir, dt * 5, 0.45)
+        speed = 5
+        if (this.stateTimer > 2.6) this.setState("stalk")
+        break
+      }
+      case "leave": {
+        this.dir.set(this.pos.x - ctx.player.x, 0, this.pos.z - ctx.player.z).normalize()
+        moveWithWalls(this.pos, this.dir, dt * 6, 0.45)
+        speed = 6
+        if (this.stateTimer > 3 || (this.stateTimer > 1 && !ctx.isObserved(eye))) this.finished = true
+        break
+      }
+    }
+
+    if (target && speed > 0) {
+      const d = this.nav.direction(this.pos, target, dt, this.dir)
+      if (d) {
+        moveWithWalls(this.pos, d, dt * speed, 0.45)
+        this.faceTowards(this.pos.x + d.x, this.pos.z + d.z, dt * 8)
+      }
+    } else if (this.state !== "leave" && this.state !== "retreat") {
+      this.faceTowards(ctx.player.x, ctx.player.z, dt * 4)
+    }
+
+    // ---- animation ----
+    this.group.position.lerp(this.pos, Math.min(1, dt * 14))
+    const moving = speed > 0 || this.state === "lunge"
+    const gaitSpeed = this.state === "lunge" ? 28 : speed * 2.6
+    this.gait += dt * (moving ? gaitSpeed : 1.2)
+    for (const leg of this.legs) {
+      const s = Math.sin(this.gait + leg.phase)
+      leg.hip.rotation.x = moving ? s * 0.55 - 0.15 : -0.15 + Math.sin(this.gait * 0.5 + leg.phase) * 0.03
+      leg.knee.rotation.x = moving ? 0.6 + Math.max(0, -s) * 0.7 : 0.55
+    }
+    const crouch = this.state === "windup" ? -0.25 : this.state === "sniff" ? -0.12 : 0
+    this.body.position.y = crouch + (moving ? Math.abs(Math.sin(this.gait)) * 0.05 : Math.sin(this.gait) * 0.01)
+    this.body.rotation.x = this.state === "sniff" ? 0.18 : this.state === "lunge" ? -0.12 : 0
+    const open = this.state === "windup" || this.state === "lunge" || this.state === "chase"
+    this.jaw.rotation.x = Math.PI / 2 + (open ? 0.5 + Math.sin(this.gait * 3) * 0.1 : 0.05)
+    this.mouthGlow.color.setHex(open ? 0xff2a10 : 0x400000)
+
+    ctx.setStatic(0)
+  }
+
+  hud(): BossHud {
+    return {
+      name: this.name,
+      label: "survive",
+      value: Math.max(0, 1 - this.elapsed / this.duration),
+      tone: "time",
+    }
+  }
+}
+
+// ===========================================================================
+// 2. THE GRIN
+// ===========================================================================
+
+function makeGrinTexture() {
+  const w = 512
+  const h = 320
+  const c = document.createElement("canvas")
+  c.width = w
+  c.height = h
+  const ctx = c.getContext("2d")!
+  ctx.clearRect(0, 0, w, h)
+  ctx.shadowColor = "rgba(255,255,240,0.9)"
+  ctx.shadowBlur = 18
+  ctx.fillStyle = "#fffdf2"
+  // eyes: two hollow, slightly uneven slits
+  for (const [x, rx, ry, tilt] of [
+    [170, 34, 22, 0.18],
+    [342, 30, 25, -0.12],
+  ]) {
+    ctx.beginPath()
+    ctx.ellipse(x, 88, rx, ry, tilt, 0, Math.PI * 2)
+    ctx.fill()
+  }
+  ctx.shadowBlur = 0
+  ctx.fillStyle = "#000"
+  ctx.beginPath()
+  ctx.arc(176, 90, 7, 0, Math.PI * 2)
+  ctx.arc(336, 92, 6, 0, Math.PI * 2)
+  ctx.fill()
+
+  // the grin: a huge crescent
+  ctx.shadowColor = "rgba(255,255,240,0.9)"
+  ctx.shadowBlur = 20
+  ctx.fillStyle = "#fffdf2"
+  ctx.beginPath()
+  ctx.moveTo(40, 170)
+  ctx.quadraticCurveTo(256, 360, 472, 170)
+  ctx.quadraticCurveTo(256, 250, 40, 170)
+  ctx.fill()
+  ctx.shadowBlur = 0
+  // teeth separators
+  ctx.strokeStyle = "rgba(0,0,0,0.85)"
+  ctx.lineWidth = 3
+  for (let i = 1; i < 22; i++) {
+    const t = i / 22
+    const x = 40 + t * 432
+    // follow both curves roughly
+    const yTop = 170 + Math.sin(t * Math.PI) * 42
+    const yBot = 170 + Math.sin(t * Math.PI) * 92
+    ctx.beginPath()
+    ctx.moveTo(x, yTop)
+    ctx.lineTo(x + (t - 0.5) * 6, yBot)
+    ctx.stroke()
+  }
+  // gum line
+  ctx.beginPath()
+  ctx.moveTo(60, 182)
+  ctx.quadraticCurveTo(256, 300, 452, 182)
+  ctx.stroke()
+
+  const tex = new THREE.CanvasTexture(c)
+  tex.colorSpace = THREE.SRGBColorSpace
+  return tex
+}
+
+function makeSmokeTexture() {
+  const s = 256
+  const c = document.createElement("canvas")
+  c.width = c.height = s
+  const ctx = c.getContext("2d")!
+  const g = ctx.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2)
+  g.addColorStop(0, "rgba(0,0,0,0.95)")
+  g.addColorStop(0.5, "rgba(0,0,0,0.75)")
+  g.addColorStop(1, "rgba(0,0,0,0)")
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, s, s)
+  const tex = new THREE.CanvasTexture(c)
+  tex.colorSpace = THREE.SRGBColorSpace
+  return tex
+}
+
+export class Grin extends Boss {
+  readonly name = "THE GRIN"
+  readonly subtitle = "it brought the dark with it"
+  readonly hint = "F flashlight · keep the beam on it"
+
+  private hp = 1
+  private face: THREE.Sprite
+  private smoke: THREE.Sprite[] = []
+  private burnTime = 0
+  private flinch = 0
+  private giggleTimer = 2
+  private dying = 0
+  private darkness = 0
+  private y = 1.7
+
+  constructor(ctx: BossContext) {
+    super(ctx)
+    const faceMat = new THREE.SpriteMaterial({
+      map: makeGrinTexture(),
+      transparent: true,
+      depthWrite: false,
+      toneMapped: false,
+      color: new THREE.Color(1.6, 1.6, 1.5),
+    })
+    this.face = new THREE.Sprite(faceMat)
+    this.face.scale.set(1.25, 0.78, 1)
+    const smokeTex = makeSmokeTexture()
+    for (let i = 0; i < 4; i++) {
+      const sm = new THREE.Sprite(
+        new THREE.SpriteMaterial({ map: smokeTex, transparent: true, depthWrite: false, opacity: 0.9 }),
+      )
+      sm.scale.setScalar(2.2 + i * 0.4)
+      sm.renderOrder = -1
+      this.smoke.push(sm)
+      this.group.add(sm)
+    }
+    this.face.renderOrder = 2
+    this.group.add(this.face)
+    this.placeNearPlayer(5, 7)
+    ctx.audio.giggle()
+  }
+
+  update(dt: number, t: number) {
+    const ctx = this.ctx
+    // the lights die while it's here
+    const targetDark = this.dying > 0 ? 0 : 0.9
+    this.darkness += (targetDark - this.darkness) * Math.min(1, dt * (this.dying > 0 ? 1.5 : 0.8))
+    ctx.setDarkness(this.darkness)
+
+    if (this.dying > 0) {
+      this.dying += dt
+      const k = Math.min(1, this.dying / 1.4)
+      this.face.scale.set(1.25 * (1 + k * 2), 0.78 * (1 - k), 1)
+      ;(this.face.material as THREE.SpriteMaterial).opacity = 1 - k
+      this.smoke.forEach((s) => ((s.material as THREE.SpriteMaterial).opacity = 0.9 * (1 - k)))
+      ctx.fx({ glitch: 0.6 * (1 - k), distort: 0.6 * (1 - k) })
+      if (this.dying > 2.2) {
+        ctx.setDarkness(0)
+        this.finished = true
+      }
+      return
+    }
+
+    const dist = this.distToPlayer()
+    const center = this.tmp.set(this.pos.x, this.y, this.pos.z)
+    const lit = ctx.inFlashlight(center)
+
+    if (lit) {
+      this.burnTime += dt
+      this.hp -= dt / 7
+      this.flinch = Math.min(1, this.flinch + dt * 4)
+      // pushed back by the light
+      this.dir.set(this.pos.x - ctx.player.x, 0, this.pos.z - ctx.player.z).normalize()
+      this.pos.addScaledVector(this.dir, dt * 1.4)
+      ctx.fx({ glitch: 0.25, distort: 0.35 })
+      if (this.burnTime > 0.15 && ctx.rng() < dt * 2.5) ctx.audio.shriek()
+      if (this.burnTime > 2.2 && this.hp > 0) {
+        // it can't stand it — it blinks somewhere else in the dark
+        this.blink()
+      }
+    } else {
+      this.burnTime = Math.max(0, this.burnTime - dt * 2)
+      this.flinch = Math.max(0, this.flinch - dt * 2)
+      // drift through walls toward the player, faster as it gets hurt
+      const speed = 1.5 + (1 - this.hp) * 1.4
+      this.dir.set(ctx.player.x - this.pos.x, 0, ctx.player.z - this.pos.z)
+      if (this.dir.lengthSq() > 1e-4) this.pos.addScaledVector(this.dir.normalize(), dt * speed)
+    }
+
+    if (this.hp <= 0) {
+      this.dying = 0.0001
+      ctx.audio.shriek()
+      ctx.audio.thump()
+      ctx.event("it burned away")
+      return
+    }
+
+    if (dist < 1.1) {
+      ctx.damagePlayer(30, this.pos)
+      ctx.audio.giggle()
+      this.blink()
+    }
+
+    this.giggleTimer -= dt
+    if (this.giggleTimer <= 0) {
+      this.giggleTimer = 4 + ctx.rng() * 5
+      ctx.audio.giggle()
+    }
+
+    // presentation
+    this.y = 1.65 + Math.sin(t * 1.3) * 0.08
+    this.group.position.set(this.pos.x, 0, this.pos.z)
+    const jitter = this.flinch * 0.06
+    this.face.position.set((ctx.rng() - 0.5) * jitter, this.y + (ctx.rng() - 0.5) * jitter, 0)
+    const stretch = 1 + this.flinch * 0.25 + Math.sin(t * 7) * 0.02
+    this.face.scale.set(1.25 * stretch, 0.78 / stretch, 1)
+    ;(this.face.material as THREE.SpriteMaterial).opacity = 0.75 + Math.sin(t * 23) * 0.1 + this.flinch * 0.15
+    this.smoke.forEach((s, i) => {
+      s.position.set(Math.sin(t * 0.7 + i) * 0.15, this.y - 0.1 + Math.cos(t * 0.5 + i * 2) * 0.12, -0.05 * i)
+      s.material.rotation = t * 0.1 * (i % 2 ? 1 : -1)
+    })
+    ctx.fx({ distort: THREE.MathUtils.clamp(1 - dist / 10, 0, 0.6) })
+    ctx.setStatic(0)
+  }
+
+  private blink() {
+    this.burnTime = 0
+    this.flinch = 0
+    this.ctx.fx({ glitch: 0.9 })
+    this.placeNearPlayer(3, 5)
+  }
+
+  hud(): BossHud {
+    return { name: this.name, label: "burn it with light", value: Math.max(0, this.hp), tone: "hp" }
+  }
+
+  dispose() {
+    this.ctx.setDarkness(0)
+    super.dispose()
+  }
+}
+
+// ===========================================================================
+// 3. THE STRETCHED MAN
+// ===========================================================================
+
+export class StretchedMan extends Boss {
+  readonly name = "THE STRETCHED MAN"
+  readonly subtitle = "it moves when you look away"
+  readonly hint = "keep it in view · back toward the exit"
+
+  private stare = 0
+  private teleportTimer = 6
+  private twitch = 0
+  private head!: THREE.Group
+  private armL!: THREE.Object3D
+  private armR!: THREE.Object3D
+  private lastObserved = false
+  /** set by the engine each frame: 0..1 progress toward the exit */
+  exitProgress = 0
+
+  constructor(ctx: BossContext) {
+    super(ctx)
+    this.build()
+    this.placeNearPlayer(5, 7)
+  }
+
+  private build() {
+    const skin = new THREE.MeshStandardMaterial({ color: 0x2e2a24, roughness: 0.9 })
+    const dark = new THREE.MeshStandardMaterial({ color: 0x0a0908, roughness: 1 })
+    // legs
+    for (const x of [-0.11, 0.11]) {
+      const leg = limb(1.55, 0.06, 0.035, skin)
+      leg.position.set(x, 1.55, 0)
+      leg.rotation.z = x * 0.15
+      this.group.add(leg)
+    }
+    // torso — narrow and long, hunched under the ceiling
+    const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.14, 0.85, 4, 8), skin)
+    torso.position.set(0, 2.05, 0.08)
+    torso.rotation.x = 0.35
+    torso.scale.set(1.2, 1, 0.7)
+    this.group.add(torso)
+    // shoulders
+    const shoulders = new THREE.Mesh(new THREE.CapsuleGeometry(0.06, 0.42, 4, 6), skin)
+    shoulders.rotation.z = Math.PI / 2
+    shoulders.position.set(0, 2.45, 0.22)
+    this.group.add(shoulders)
+    // arms hang past the knees
+    const mkArm = (x: number) => {
+      const a = new THREE.Group()
+      a.position.set(x, 2.45, 0.22)
+      const upper = limb(1.0, 0.045, 0.03, skin)
+      a.add(upper)
+      const fore = limb(1.05, 0.03, 0.02, skin)
+      fore.position.y = -1.0
+      fore.rotation.x = -0.15
+      a.add(fore)
+      // long fingers
+      for (let i = 0; i < 4; i++) {
+        const f = limb(0.32, 0.01, 0.005, skin)
+        f.position.set(-0.03 + i * 0.02, -2.03, 0.02)
+        f.rotation.z = (i - 1.5) * 0.08
+        a.add(f)
+      }
+      this.group.add(a)
+      return a
+    }
+    this.armL = mkArm(-0.24)
+    this.armR = mkArm(0.24)
+    // neck + bent head pressed against the ceiling
+    this.head = new THREE.Group()
+    this.head.position.set(0, 2.62, 0.35)
+    this.group.add(this.head)
+    const neck = limb(0.25, 0.04, 0.05, skin)
+    neck.rotation.x = -0.9
+    neck.position.set(0, 0.12, -0.12)
+    this.head.add(neck)
+    const skull = new THREE.Mesh(new THREE.SphereGeometry(0.16, 12, 10), skin)
+    skull.scale.set(0.85, 1.25, 0.9)
+    this.head.add(skull)
+    // faceless — just a black hollow where the face should be
+    const hollow = new THREE.Mesh(new THREE.CircleGeometry(0.07, 12), dark)
+    hollow.position.set(0, -0.02, 0.135)
+    hollow.scale.set(0.7, 1.5, 1)
+    this.head.add(hollow)
+    this.head.rotation.set(0.5, 0, 0.35)
+  }
+
+  update(dt: number, t: number) {
+    const ctx = this.ctx
+    const dist = this.distToPlayer()
+    const observed =
+      ctx.isObserved(this.tmp.set(this.pos.x, 1.6, this.pos.z)) ||
+      ctx.isObserved(this.tmp.set(this.pos.x, 2.6, this.pos.z))
+
+    if (observed) {
+      this.stare += dt
+      // staring too long wears you down
+      if (this.stare > 3) ctx.damagePlayer(dt * 5, this.pos)
+      ctx.fx({ distort: Math.min(0.9, 0.2 + this.stare * 0.12) })
+      ctx.setStatic(Math.min(1, 0.25 + this.stare * 0.15) * THREE.MathUtils.clamp(1.2 - dist / 25, 0.2, 1))
+      if (!this.lastObserved) ctx.audio.flickerPop()
+      // occasional involuntary twitch — it's frozen but not still
+      if (ctx.rng() < dt * 0.8) this.twitch = 1
+    } else {
+      this.stare = Math.max(0, this.stare - dt * 1.5)
+      ctx.setStatic(0.08)
+      const d = this.nav.direction(this.pos, ctx.player, dt, this.dir)
+      if (d) {
+        moveWithWalls(this.pos, d, dt * 6.8, 0.35)
+        this.faceTowards(ctx.player.x, ctx.player.z, 1)
+      }
+      // if it falls behind it simply appears closer
+      this.teleportTimer -= dt
+      if (this.teleportTimer <= 0 && dist > 22) {
+        this.teleportTimer = 5 + ctx.rng() * 4
+        this.placeNearPlayer(4, 6)
+        ctx.audio.distantFootstep()
+      }
+    }
+    this.lastObserved = observed
+
+    if (dist < 1.3) {
+      ctx.damagePlayer(45, this.pos)
+      ctx.audio.thump()
+      ctx.fx({ glitch: 1 })
+      this.placeNearPlayer(5, 7)
+    }
+
+    // presentation: snap instantly (no lerp) so movement only ever "happens" off-screen
+    this.group.position.copy(this.pos)
+    this.twitch = Math.max(0, this.twitch - dt * 6)
+    this.head.rotation.z = 0.35 + this.twitch * 0.5 * Math.sin(t * 60)
+    this.armL.rotation.x = Math.sin(t * 0.3) * 0.03
+    this.armR.rotation.x = -Math.sin(t * 0.3) * 0.03 + this.twitch * 0.2
+  }
+
+  hud(): BossHud {
+    return { name: this.name, label: "reach the exit", value: this.exitProgress, tone: "exit" }
+  }
+}

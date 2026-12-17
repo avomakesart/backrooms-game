@@ -46,6 +46,9 @@ export function TitleScreen({ onStart, onSettings, onQuit }: TitleScreenProps) {
         <p className="mt-4 max-w-md text-balance text-center text-sm leading-relaxed text-amber-100/40">
           You noclipped out of reality. The hum of fluorescent lights stretches on forever.
         </p>
+        <p className="mt-3 max-w-md text-balance text-center text-[11px] uppercase leading-relaxed tracking-[0.25em] text-red-200/40">
+          Recover 3 tapes. Each one wakes something up.
+        </p>
 
         <div className="mt-12 flex flex-col items-center gap-1">
           <MenuButton label="Start Game" onClick={onStart} />

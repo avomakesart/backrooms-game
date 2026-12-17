@@ -1,38 +1,60 @@
 "use client"
 
 import { useEffect, useRef, useState, useCallback } from "react"
-import { BackroomsEngine, type EngineSettings } from "@/lib/backrooms/engine"
+import { BackroomsEngine, type EngineSettings, type HudState, type RunStats } from "@/lib/backrooms/engine"
 import { Hud } from "./hud"
 import { TouchControls } from "./touch-controls"
 import { PauseOverlay } from "./pause-overlay"
 
 interface GameCanvasProps {
   settings: EngineSettings
-  onExit: () => void
+  onExit: (stats: RunStats) => void
+  onDeath: (stats: RunStats) => void
   onQuit: () => void
   onOpenSettings: () => void
 }
 
-export function GameCanvas({ settings, onExit, onQuit, onOpenSettings }: GameCanvasProps) {
+export function GameCanvas({ settings, onExit, onDeath, onQuit, onOpenSettings }: GameCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const engineRef = useRef<BackroomsEngine | null>(null)
   const [locked, setLocked] = useState(false)
   const [isTouch, setIsTouch] = useState(false)
-  const [stamina, setStamina] = useState(100)
+  const [hud, setHud] = useState<HudState | null>(null)
   const [chasing, setChasing] = useState(false)
+  const [hurtFlash, setHurtFlash] = useState(0)
+  const [bossIntro, setBossIntro] = useState<{ name: string; subtitle: string } | null>(null)
   const [eventText, setEventText] = useState<string | null>(null)
   const eventTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const introTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const hurtTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  // create engine once
+  // keep the latest callbacks without recreating the engine
+  const cbRef = useRef({ onExit, onDeath })
+  cbRef.current = { onExit, onDeath }
+
   useEffect(() => {
     if (!containerRef.current) return
     const touch = typeof window !== "undefined" && ("ontouchstart" in window || navigator.maxTouchPoints > 0)
     setIsTouch(touch)
 
     const engine = new BackroomsEngine(containerRef.current, settings, {
-      onStamina: (v) => setStamina(v),
-      onExit: () => onExit(),
+      onHud: (s) => setHud(s),
+      onExit: (stats) => cbRef.current.onExit(stats),
+      onDeath: (stats) => {
+        if (document.pointerLockElement) document.exitPointerLock()
+        cbRef.current.onDeath(stats)
+      },
       onChaseChange: (a) => setChasing(a),
+      onDamage: () => {
+        setHurtFlash(1)
+        if (hurtTimerRef.current) clearTimeout(hurtTimerRef.current)
+        hurtTimerRef.current = setTimeout(() => setHurtFlash(0), 120)
+      },
+      onBossIntro: (name, subtitle) => {
+        setBossIntro({ name, subtitle })
+        if (introTimerRef.current) clearTimeout(introTimerRef.current)
+        introTimerRef.current = setTimeout(() => setBossIntro(null), 3400)
+      },
       onEvent: (label) => {
         setEventText(label)
         if (eventTimerRef.current) clearTimeout(eventTimerRef.current)
@@ -40,6 +62,9 @@ export function GameCanvas({ settings, onExit, onQuit, onOpenSettings }: GameCan
       },
     })
     engineRef.current = engine
+    if (process.env.NODE_ENV === "development") {
+      ;(window as unknown as { __engine?: BackroomsEngine }).__engine = engine
+    }
     engine.start()
 
     const onKeyDown = (e: KeyboardEvent) => engine.onKeyDown(e)
@@ -48,7 +73,6 @@ export function GameCanvas({ settings, onExit, onQuit, onOpenSettings }: GameCan
     window.addEventListener("keyup", onKeyUp)
 
     if (touch) {
-      // touch devices: run immediately, no pointer lock
       engine.setPaused(false)
       setLocked(true)
     } else {
@@ -58,18 +82,17 @@ export function GameCanvas({ settings, onExit, onQuit, onOpenSettings }: GameCan
     return () => {
       window.removeEventListener("keydown", onKeyDown)
       window.removeEventListener("keyup", onKeyUp)
+      for (const r of [eventTimerRef, introTimerRef, hurtTimerRef]) if (r.current) clearTimeout(r.current)
       engine.dispose()
       engineRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // react to settings changes
   useEffect(() => {
     engineRef.current?.updateSettings(settings)
   }, [settings])
 
-  // pointer lock handling (desktop)
   useEffect(() => {
     if (isTouch) return
     const onMove = (e: MouseEvent) => engineRef.current?.onMouseMove(e)
@@ -92,16 +115,12 @@ export function GameCanvas({ settings, onExit, onQuit, onOpenSettings }: GameCan
   }, [isTouch])
 
   const requestLock = useCallback(() => {
+    engineRef.current?.audio.resume()
     containerRef.current?.requestPointerLock()
   }, [])
 
-  // touch handlers
-  const handleTouchMove = useCallback((x: number, y: number) => {
-    engineRef.current?.setTouchMove(x, y)
-  }, [])
-  const handleLook = useCallback((dx: number, dy: number) => {
-    engineRef.current?.applyLook(dx, dy)
-  }, [])
+  const handleTouchMove = useCallback((x: number, y: number) => engineRef.current?.setTouchMove(x, y), [])
+  const handleLook = useCallback((dx: number, dy: number) => engineRef.current?.applyLook(dx, dy), [])
   const handleSprint = useCallback((v: boolean) => engineRef.current?.setSprint(v), [])
   const handleCrouch = useCallback((v: boolean) => engineRef.current?.setCrouch(v), [])
   const handleFlashlight = useCallback(() => engineRef.current?.toggleFlashlight(), [])
@@ -110,11 +129,10 @@ export function GameCanvas({ settings, onExit, onQuit, onOpenSettings }: GameCan
     <div className="fixed inset-0 bg-black">
       <div ref={containerRef} className="absolute inset-0 cursor-none" />
 
-      <Hud stamina={stamina} chasing={chasing} />
+      <Hud state={hud} chasing={chasing} hurtFlash={hurtFlash} bossIntro={bossIntro} />
 
-      {/* event subtitle */}
       {eventText && (
-        <div className="pointer-events-none absolute bottom-24 left-1/2 z-30 -translate-x-1/2 font-mono text-sm text-amber-100/40 vhs-text">
+        <div className="vhs-text pointer-events-none absolute bottom-24 left-1/2 z-30 -translate-x-1/2 font-mono text-sm uppercase tracking-[0.3em] text-amber-100/50">
           {eventText}
         </div>
       )}
@@ -129,7 +147,6 @@ export function GameCanvas({ settings, onExit, onQuit, onOpenSettings }: GameCan
         />
       )}
 
-      {/* desktop: click to lock / pause overlay */}
       {!isTouch && !locked && (
         <PauseOverlay onResume={requestLock} onSettings={onOpenSettings} onQuit={onQuit} />
       )}

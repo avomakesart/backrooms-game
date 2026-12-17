@@ -22,7 +22,7 @@ export function PauseOverlay({ onResume, onSettings, onQuit }: PauseOverlayProps
           <MenuButton onClick={onQuit}>Leave</MenuButton>
         </div>
         <p className="max-w-xs font-mono text-[11px] leading-relaxed text-amber-100/30">
-          WASD move · Mouse look · Shift sprint · Ctrl crouch · F flashlight · Esc pause
+          WASD move · Mouse look · Shift sprint · Ctrl/C crouch · F flashlight · Esc pause
         </p>
       </div>
     </div>

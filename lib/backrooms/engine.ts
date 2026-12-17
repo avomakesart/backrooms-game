@@ -3,20 +3,14 @@ import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js"
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js"
 import { ShaderPass } from "three/addons/postprocessing/ShaderPass.js"
 import { AfterimagePass } from "three/addons/postprocessing/AfterimagePass.js"
+import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js"
+import { OutputPass } from "three/addons/postprocessing/OutputPass.js"
 import { VHSShader } from "./vhs"
 import { AudioEngine } from "./audio"
-import {
-  CELL,
-  WALL_HEIGHT,
-  getCell,
-  isWall,
-  worldToCell,
-  cellToWorld,
-  getSector,
-  sectorOf,
-  type Theme,
-} from "./maze"
+import { CELL, WALL_HEIGHT, getCell, isWall, worldToCell, cellToWorld, type Theme } from "./maze"
 import { hash2, makeRng } from "./rng"
+import { lineOfSight, pickReachableCell } from "./nav"
+import { Boss, Grin, Howler, StretchedMan, type BossContext, type BossHud } from "./bosses"
 
 export type Quality = "low" | "medium" | "high"
 
@@ -28,28 +22,60 @@ export interface EngineSettings {
   motionBlur: boolean
 }
 
+export interface RunStats {
+  time: number
+  distance: number
+  tapes: number
+}
+
+export interface HudState {
+  health: number
+  stamina: number
+  battery: number
+  flashlight: boolean
+  tapes: number
+  tapesTotal: number
+  /** strength 0..1, angle in radians relative to view (0 = straight ahead, + = right) */
+  signal: { strength: number; angle: number } | null
+  boss: BossHud | null
+  objective: string
+  hint: string | null
+}
+
 export interface EngineCallbacks {
-  onStamina?: (v: number) => void
-  onExit?: () => void
+  onHud?: (s: HudState) => void
+  onExit?: (stats: RunStats) => void
+  onDeath?: (stats: RunStats) => void
   onChaseChange?: (active: boolean) => void
   onEvent?: (label: string) => void
+  onDamage?: (amount: number) => void
+  onBossIntro?: (name: string, subtitle: string) => void
 }
 
 const CHUNK = 6 // cells per chunk side
+const TAPES_TOTAL = 3
+const PANEL_HDR = 2.6 // light panels render above 1.0 so bloom picks them up
+
+interface Fixture {
+  pos: THREE.Vector3
+  flicker: number // 0..1 hash; > FLICKER_T means this tube flickers
+}
+const FLICKER_T = 0.86
 
 interface Chunk {
   key: string
   group: THREE.Group
-  fixtures: THREE.Vector3[]
+  fixtures: Fixture[]
+  flickerPanels: { mesh: THREE.InstancedMesh; index: number; base: THREE.Color; fixture: Fixture }[]
 }
 
 const THEME_COLORS: Record<Theme, { wall: number; floor: number; ceil: number; light: number; fog: number }> = {
-  office: { wall: 0xb8a44e, floor: 0x9c8a3e, ceil: 0xcabf7a, light: 0xfff2c0, fog: 0x6f6536 },
-  open: { wall: 0xbfaf58, floor: 0xa1903f, ceil: 0xd0c585, light: 0xfff4c8, fog: 0x756a38 },
-  pool: { wall: 0x9fb6c4, floor: 0x76a8c0, ceil: 0xcfe0e8, light: 0xeaf6ff, fog: 0x4f7484 },
-  red: { wall: 0x6e2424, floor: 0x471616, ceil: 0x7a2a2a, light: 0xff5a4a, fog: 0x3a0e0e },
-  playroom: { wall: 0xb88a5a, floor: 0x9a6a3a, ceil: 0xd6c08a, light: 0xffe6b0, fog: 0x5e4628 },
-  tv: { wall: 0x7a7458, floor: 0x5e5942, ceil: 0x8a8468, light: 0xcfcab0, fog: 0x3c3a2e },
+  office: { wall: 0xffffff, floor: 0xffffff, ceil: 0xffffff, light: 0xfff4d2, fog: 0x9a8a4a },
+  open: { wall: 0xfff6e0, floor: 0xf4ecd0, ceil: 0xffffff, light: 0xfff6dc, fog: 0x958a52 },
+  pool: { wall: 0xb9d6e6, floor: 0x9cc8dc, ceil: 0xe2f0f6, light: 0xeaf6ff, fog: 0x5b8597 },
+  red: { wall: 0x8a3030, floor: 0x5a1c1c, ceil: 0x8a3434, light: 0xff6a55, fog: 0x4a1210 },
+  playroom: { wall: 0xe0b588, floor: 0xc08a56, ceil: 0xf0dcb0, light: 0xffe6b0, fog: 0x7a5a34 },
+  tv: { wall: 0x9a9478, floor: 0x7a7458, ceil: 0xaaa488, light: 0xd8d4c0, fog: 0x4a4838 },
 }
 
 export class BackroomsEngine {
@@ -60,6 +86,7 @@ export class BackroomsEngine {
   private composer!: EffectComposer
   private vhsPass!: ShaderPass
   private afterimage!: AfterimagePass
+  private bloom!: UnrealBloomPass
   private clock = new THREE.Clock()
   private rafId = 0
   private running = false
@@ -73,7 +100,7 @@ export class BackroomsEngine {
   private yaw = 0
   private pitch = 0
   private pos = new THREE.Vector3(0, 1.6, 0)
-  private velocity = new THREE.Vector3()
+  private feet = new THREE.Vector3()
   private keys = new Set<string>()
   private touchMove = { x: 0, y: 0 }
   private touchSprint = false
@@ -85,13 +112,24 @@ export class BackroomsEngine {
   private stepTimer = 0
   private radius = 0.32
   private totalDistance = 0
+  private playTime = 0
+  private noise = 0
+  private health = 100
+  private invuln = 0
+  private sinceHit = 99
+  private dead = false
+  private shake = 0
+  private kick = 0
 
   // lights
   private ambient!: THREE.HemisphereLight
   private flashlight!: THREE.SpotLight
   private flashlightOn = false
+  private battery = 1
   private dynLights: THREE.PointLight[] = []
-  private activeFixtures: THREE.Vector3[] = []
+  private activeFixtures: Fixture[] = []
+  private darkness = 0
+  private globalFlicker = 0
 
   // world
   private chunks = new Map<string, Chunk>()
@@ -99,41 +137,61 @@ export class BackroomsEngine {
   private wallMat!: THREE.MeshStandardMaterial
   private floorMat!: THREE.MeshStandardMaterial
   private ceilMat!: THREE.MeshStandardMaterial
+  private panelMat!: THREE.MeshBasicMaterial
   private wallGeo!: THREE.BoxGeometry
   private panelGeo!: THREE.BoxGeometry
   private textures: THREE.Texture[] = []
+  private fogColor = new THREE.Color(THEME_COLORS.office.fog)
+  private fogTarget = new THREE.Color(THEME_COLORS.office.fog)
 
   // dust
   private dust!: THREE.Points
 
-  // entity
+  // ambient lurker (exploration only)
   private entity!: THREE.Group
   private entityActive = false
-  private entityState: "lurk" | "peek" | "chase" = "lurk"
+  private entityState: "lurk" | "chase" = "lurk"
   private entityPos = new THREE.Vector3()
-  private entityTimer = 0
-  private entitySpawnCooldown = 18
+  private entitySpawnCooldown = 30
   private stareTimer = 0
   private losBrokenTimer = 0
   private chaseIntensity = 0
 
+  // objective
+  private phase: "explore" | "boss" | "final" = "explore"
+  private tapes = 0
+  private tape: THREE.Group | null = null
+  private tapeLed: THREE.MeshBasicMaterial | null = null
+  private tapePos = new THREE.Vector3()
+  private tapeSpawnDelay = 2
+  private boss: Boss | null = null
+  private bossDelay = 0
+  private pendingBoss: (() => Boss) | null = null
+  private objective = "find the tapes"
+  private hint: string | null = null
+  private hudTimer = 0
+
   // exit
   private exitMesh: THREE.Group | null = null
   private exitPos = new THREE.Vector3()
+  private exitStartDist = 1
   private exitFound = false
 
   // events
-  private eventTimer = 6
+  private eventTimer = 10
   private randomSfxTimer = 4
   private distortionTarget = 0
   private glitchTarget = 0
   private rng = makeRng((Math.random() * 1e9) | 0)
 
   // reusable
-  private raycaster = new THREE.Raycaster()
   private tmpV = new THREE.Vector3()
+  private camWorld = new THREE.Vector3()
+  private camDir = new THREE.Vector3()
   private frustum = new THREE.Frustum()
   private projScreenMatrix = new THREE.Matrix4()
+
+  private bossCtx: BossContext
 
   constructor(container: HTMLElement, settings: EngineSettings, callbacks: EngineCallbacks) {
     this.container = container
@@ -143,6 +201,8 @@ export class BackroomsEngine {
     this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" })
     this.renderer.setClearColor(0x000000)
     this.renderer.outputColorSpace = THREE.SRGBColorSpace
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    this.renderer.toneMappingExposure = 1.05
     container.appendChild(this.renderer.domElement)
 
     this.scene = new THREE.Scene()
@@ -157,130 +217,253 @@ export class BackroomsEngine {
     this.applyQuality()
     this.handleResize()
 
+    this.bossCtx = this.makeBossContext()
+
     window.addEventListener("resize", this.handleResize)
   }
 
   // ---------- procedural textures ----------
-  private makeTexture(
-    base: string,
-    draw: (ctx: CanvasRenderingContext2D, s: number) => void,
-    repeat = 1,
-  ): THREE.Texture {
-    const s = 256
+  private canvas(w: number, h: number) {
     const c = document.createElement("canvas")
-    c.width = s
-    c.height = s
-    const ctx = c.getContext("2d")!
-    ctx.fillStyle = base
-    ctx.fillRect(0, 0, s, s)
-    draw(ctx, s)
+    c.width = w
+    c.height = h
+    return { c, ctx: c.getContext("2d")! }
+  }
+
+  private toTexture(c: HTMLCanvasElement, repeatX = 1, repeatY = 1, srgb = true) {
     const tex = new THREE.CanvasTexture(c)
     tex.wrapS = tex.wrapT = THREE.RepeatWrapping
-    tex.repeat.set(repeat, repeat)
-    tex.anisotropy = 4
-    tex.colorSpace = THREE.SRGBColorSpace
+    tex.repeat.set(repeatX, repeatY)
+    tex.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy())
+    if (srgb) tex.colorSpace = THREE.SRGBColorSpace
     this.textures.push(tex)
     return tex
   }
 
+  private noisePixels(ctx: CanvasRenderingContext2D, w: number, h: number, amount: number) {
+    const img = ctx.getImageData(0, 0, w, h)
+    const d = img.data
+    for (let i = 0; i < d.length; i += 4) {
+      const n = (Math.random() - 0.5) * amount
+      d[i] += n
+      d[i + 1] += n
+      d[i + 2] += n * 0.8
+    }
+    ctx.putImageData(img, 0, 0)
+  }
+
+  private stain(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, color: string, alpha: number) {
+    // irregular blotch built from overlapping soft circles, with a darker rim
+    for (let i = 0; i < 7; i++) {
+      const ox = x + (Math.random() - 0.5) * r
+      const oy = y + (Math.random() - 0.5) * r * 0.8
+      const rr = r * (0.35 + Math.random() * 0.5)
+      const g = ctx.createRadialGradient(ox, oy, rr * 0.2, ox, oy, rr)
+      g.addColorStop(0, `rgba(${color},${alpha * 0.6})`)
+      g.addColorStop(0.8, `rgba(${color},${alpha})`)
+      g.addColorStop(1, `rgba(${color},0)`)
+      ctx.fillStyle = g
+      ctx.beginPath()
+      ctx.arc(ox, oy, rr, 0, Math.PI * 2)
+      ctx.fill()
+    }
+  }
+
   private buildMaterials() {
-    // wallpaper: faint vertical stripes + water stains + damage
-    const wallTex = this.makeTexture("#c4b056", (ctx, s) => {
-      for (let x = 0; x < s; x += 8) {
-        ctx.fillStyle = x % 16 === 0 ? "rgba(0,0,0,0.05)" : "rgba(255,255,255,0.04)"
-        ctx.fillRect(x, 0, 4, s)
+    // --- wallpaper: the classic mono-yellow with thin stripes + faint motif ---
+    // One texture spans a full 4m x 3m wall face, so keep a 4:3 canvas.
+    const W = 512
+    const H = 384
+    const wall = this.canvas(W, H)
+    {
+      const ctx = wall.ctx
+      ctx.fillStyle = "#c8b35c"
+      ctx.fillRect(0, 0, W, H)
+      // vertical stripe pairs
+      for (let x = 0; x < W; x += 32) {
+        ctx.fillStyle = "rgba(120,96,30,0.16)"
+        ctx.fillRect(x, 0, 2, H)
+        ctx.fillStyle = "rgba(255,240,180,0.10)"
+        ctx.fillRect(x + 3, 0, 1, H)
+        ctx.fillStyle = "rgba(120,96,30,0.08)"
+        ctx.fillRect(x + 16, 0, 1, H)
       }
-      // water stains
-      for (let i = 0; i < 6; i++) {
-        const x = Math.random() * s
-        const y = Math.random() * s
-        const r = 12 + Math.random() * 40
+      // small diamond motif between stripes
+      ctx.fillStyle = "rgba(130,104,40,0.13)"
+      for (let y = 10; y < H; y += 22) {
+        for (let x = 8; x < W; x += 32) {
+          const ox = x + ((y / 22) % 2 ? 8 : 0)
+          ctx.beginPath()
+          ctx.moveTo(ox, y - 4)
+          ctx.lineTo(ox + 3, y)
+          ctx.lineTo(ox, y + 4)
+          ctx.lineTo(ox - 3, y)
+          ctx.fill()
+        }
+      }
+      // grime toward the floor, water damage from the ceiling
+      const floorGrime = ctx.createLinearGradient(0, H * 0.7, 0, H)
+      floorGrime.addColorStop(0, "rgba(70,55,20,0)")
+      floorGrime.addColorStop(1, "rgba(70,55,20,0.28)")
+      ctx.fillStyle = floorGrime
+      ctx.fillRect(0, 0, W, H)
+      const ceilGrime = ctx.createLinearGradient(0, 0, 0, H * 0.15)
+      ceilGrime.addColorStop(0, "rgba(80,62,25,0.25)")
+      ceilGrime.addColorStop(1, "rgba(80,62,25,0)")
+      ctx.fillStyle = ceilGrime
+      ctx.fillRect(0, 0, W, H)
+      for (let i = 0; i < 3; i++) {
+        const x = Math.random() * W
+        // drip streaks from the top
+        const len = 60 + Math.random() * 150
+        const g = ctx.createLinearGradient(0, 0, 0, len)
+        g.addColorStop(0, "rgba(90,68,24,0.3)")
+        g.addColorStop(1, "rgba(90,68,24,0)")
+        ctx.fillStyle = g
+        ctx.fillRect(x, 0, 6 + Math.random() * 18, len)
+      }
+      // baseboard
+      ctx.fillStyle = "#7c6a33"
+      ctx.fillRect(0, H - 14, W, 14)
+      ctx.fillStyle = "rgba(255,240,190,0.22)"
+      ctx.fillRect(0, H - 14, W, 2)
+      ctx.fillStyle = "rgba(0,0,0,0.35)"
+      ctx.fillRect(0, H - 2, W, 2)
+      // panel seams every half wall
+      ctx.fillStyle = "rgba(90,70,25,0.18)"
+      ctx.fillRect(W / 2 - 1, 0, 2, H - 14)
+      this.noisePixels(ctx, W, H, 10)
+    }
+    const wallTex = this.toTexture(wall.c)
+
+    // --- carpet: damp, mottled, slightly fibrous ---
+    const S = 512
+    const carpet = this.canvas(S, S)
+    {
+      const ctx = carpet.ctx
+      ctx.fillStyle = "#a99448"
+      ctx.fillRect(0, 0, S, S)
+      // broad, low-contrast mottling (tiles every 4m, so nothing that reads as a repeated shape)
+      for (let i = 0; i < 40; i++) {
+        const x = Math.random() * S
+        const y = Math.random() * S
+        const r = 20 + Math.random() * 60
         const g = ctx.createRadialGradient(x, y, 0, x, y, r)
-        g.addColorStop(0, "rgba(60,45,20,0.28)")
-        g.addColorStop(1, "rgba(60,45,20,0)")
+        const dark = Math.random() > 0.4
+        g.addColorStop(0, dark ? "rgba(70,58,22,0.07)" : "rgba(255,240,180,0.05)")
+        g.addColorStop(1, "rgba(0,0,0,0)")
         ctx.fillStyle = g
         ctx.fillRect(x - r, y - r, r * 2, r * 2)
       }
-      // wallpaper damage scuffs
-      for (let i = 0; i < 200; i++) {
-        ctx.fillStyle = `rgba(0,0,0,${Math.random() * 0.06})`
-        ctx.fillRect(Math.random() * s, Math.random() * s, 1, Math.random() * 3)
+      // directional fibres
+      for (let i = 0; i < 5000; i++) {
+        const x = Math.random() * S
+        const y = Math.random() * S
+        ctx.fillStyle = Math.random() > 0.5 ? "rgba(60,48,15,0.10)" : "rgba(255,240,180,0.06)"
+        ctx.fillRect(x, y, 1, 2 + Math.random() * 3)
       }
-    })
+      this.noisePixels(ctx, S, S, 26)
+    }
+    const carpetTex = this.toTexture(carpet.c, CHUNK, CHUNK)
 
-    const floorTex = this.makeTexture("#a8963f", (ctx, s) => {
-      // carpet speckle
+    // --- ceiling: 6x6 acoustic tiles per cell with T-bar grid ---
+    const ceil = this.canvas(S, S)
+    {
+      const ctx = ceil.ctx
+      ctx.fillStyle = "#e0d7a8"
+      ctx.fillRect(0, 0, S, S)
+      // perforations
       for (let i = 0; i < 9000; i++) {
-        const v = Math.random()
-        ctx.fillStyle = v > 0.5 ? `rgba(0,0,0,${Math.random() * 0.12})` : `rgba(255,255,255,${Math.random() * 0.07})`
-        ctx.fillRect(Math.random() * s, Math.random() * s, 1, 1)
+        ctx.fillStyle = `rgba(80,70,40,${Math.random() * 0.22})`
+        ctx.fillRect(Math.random() * S, Math.random() * S, 1, 1)
       }
-      for (let i = 0; i < 5; i++) {
-        const x = Math.random() * s
-        const y = Math.random() * s
-        const r = 20 + Math.random() * 50
-        const g = ctx.createRadialGradient(x, y, 0, x, y, r)
-        g.addColorStop(0, "rgba(40,30,12,0.25)")
-        g.addColorStop(1, "rgba(40,30,12,0)")
-        ctx.fillStyle = g
-        ctx.fillRect(x - r, y - r, r * 2, r * 2)
+      this.stain(ctx, Math.random() * S, Math.random() * S, 30 + Math.random() * 30, "120,92,40", 0.07)
+      const step = S / 6
+      ctx.fillStyle = "#cfc59a"
+      for (let i = 0; i <= 6; i++) {
+        ctx.fillRect(i * step - 3, 0, 6, S)
+        ctx.fillRect(0, i * step - 3, S, 6)
       }
-    })
-    floorTex.repeat.set(CHUNK, CHUNK)
+      ctx.fillStyle = "rgba(0,0,0,0.18)"
+      for (let i = 0; i <= 6; i++) {
+        ctx.fillRect(i * step + 3, 0, 1, S)
+        ctx.fillRect(0, i * step + 3, S, 1)
+      }
+      this.noisePixels(ctx, S, S, 8)
+    }
+    const ceilTex = this.toTexture(ceil.c, CHUNK, CHUNK)
 
-    const ceilTex = this.makeTexture("#d8cd8e", (ctx, s) => {
-      // tile grid
-      ctx.strokeStyle = "rgba(0,0,0,0.12)"
-      ctx.lineWidth = 2
-      for (let i = 0; i <= s; i += s / 4) {
-        ctx.beginPath()
-        ctx.moveTo(i, 0)
-        ctx.lineTo(i, s)
-        ctx.moveTo(0, i)
-        ctx.lineTo(s, i)
-        ctx.stroke()
-      }
-      // discoloration
-      for (let i = 0; i < 8; i++) {
-        const x = Math.random() * s
-        const y = Math.random() * s
-        const r = 15 + Math.random() * 45
-        const g = ctx.createRadialGradient(x, y, 0, x, y, r)
-        g.addColorStop(0, "rgba(90,70,30,0.3)")
-        g.addColorStop(1, "rgba(90,70,30,0)")
+    // --- light panel: prismatic diffuser inside a metal frame ---
+    const panel = this.canvas(128, 256)
+    {
+      const ctx = panel.ctx
+      ctx.fillStyle = "#fffbe8"
+      ctx.fillRect(0, 0, 128, 256)
+      ctx.fillStyle = "rgba(200,190,150,0.35)"
+      for (let y = 0; y < 256; y += 6) ctx.fillRect(0, y, 128, 1)
+      for (let x = 0; x < 128; x += 6) ctx.fillRect(x, 0, 1, 256)
+      // tubes glowing through the diffuser
+      for (const x of [36, 92]) {
+        const g = ctx.createLinearGradient(x - 22, 0, x + 22, 0)
+        g.addColorStop(0, "rgba(255,255,255,0)")
+        g.addColorStop(0.5, "rgba(255,255,255,0.7)")
+        g.addColorStop(1, "rgba(255,255,255,0)")
         ctx.fillStyle = g
-        ctx.fillRect(x - r, y - r, r * 2, r * 2)
+        ctx.fillRect(x - 22, 10, 44, 236)
       }
-    })
-    ceilTex.repeat.set(CHUNK, CHUNK)
+      ctx.strokeStyle = "#6e6650"
+      ctx.lineWidth = 10
+      ctx.strokeRect(0, 0, 128, 256)
+    }
+    const panelTex = this.toTexture(panel.c)
 
-    this.wallMat = new THREE.MeshStandardMaterial({ map: wallTex, color: 0xffffff, roughness: 0.95, metalness: 0 })
-    this.floorMat = new THREE.MeshStandardMaterial({ map: floorTex, color: 0xffffff, roughness: 1, metalness: 0 })
-    this.ceilMat = new THREE.MeshStandardMaterial({ map: ceilTex, color: 0xffffff, roughness: 0.9, metalness: 0 })
+    this.wallMat = new THREE.MeshStandardMaterial({
+      map: wallTex,
+      bumpMap: wallTex,
+      bumpScale: 0.6,
+      roughness: 0.92,
+      metalness: 0,
+    })
+    this.floorMat = new THREE.MeshStandardMaterial({
+      map: carpetTex,
+      bumpMap: carpetTex,
+      bumpScale: 1.4,
+      roughness: 1,
+      metalness: 0,
+    })
+    this.ceilMat = new THREE.MeshStandardMaterial({
+      map: ceilTex,
+      bumpMap: ceilTex,
+      bumpScale: 0.8,
+      roughness: 0.95,
+      metalness: 0,
+    })
+    this.panelMat = new THREE.MeshBasicMaterial({ map: panelTex, color: 0xffffff, toneMapped: false })
+    this.panelMat.color.setScalar(PANEL_HDR)
 
     this.wallGeo = new THREE.BoxGeometry(CELL, WALL_HEIGHT, CELL)
-    this.panelGeo = new THREE.BoxGeometry(CELL * 0.55, 0.08, CELL * 0.55)
+    this.panelGeo = new THREE.BoxGeometry(1.25, 0.04, 2.5)
   }
 
   private buildLights() {
-    this.ambient = new THREE.HemisphereLight(0xfff0c0, 0x6b5d2a, 0.95)
+    this.ambient = new THREE.HemisphereLight(0xfff1c8, 0x6e5f2a, 1.15)
     this.scene.add(this.ambient)
 
-    this.flashlight = new THREE.SpotLight(0xfff6e0, 0, 24, Math.PI / 7, 0.4, 1.4)
-    this.flashlight.position.set(0, 0, 0)
+    this.flashlight = new THREE.SpotLight(0xfff6e0, 0, 30, Math.PI / 7.5, 0.45, 1.6)
+    this.flashlight.position.set(0.15, -0.15, 0)
     this.camera.add(this.flashlight)
     this.flashlight.target.position.set(0, 0, -1)
     this.camera.add(this.flashlight.target)
 
-    for (let i = 0; i < 6; i++) {
-      const p = new THREE.PointLight(0xfff2c0, 0, 14, 2)
+    for (let i = 0; i < 8; i++) {
+      const p = new THREE.PointLight(0xfff2c8, 0, 13, 1.6)
       this.scene.add(p)
       this.dynLights.push(p)
     }
   }
 
   private buildDust() {
-    const count = 600
+    const count = 700
     const geo = new THREE.BufferGeometry()
     const positions = new Float32Array(count * 3)
     for (let i = 0; i < count; i++) {
@@ -291,9 +474,9 @@ export class BackroomsEngine {
     geo.setAttribute("position", new THREE.BufferAttribute(positions, 3))
     const mat = new THREE.PointsMaterial({
       color: 0xfff6d0,
-      size: 0.025,
+      size: 0.02,
       transparent: true,
-      opacity: 0.5,
+      opacity: 0.45,
       depthWrite: false,
       sizeAttenuation: true,
     })
@@ -303,20 +486,27 @@ export class BackroomsEngine {
   }
 
   private buildEntity() {
+    // the thin silhouette that sometimes watches you between encounters
     this.entity = new THREE.Group()
-    const mat = new THREE.MeshStandardMaterial({ color: 0x05060a, roughness: 1, metalness: 0, emissive: 0x000000 })
-    const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.32, 1.5, 4, 8), mat)
-    body.position.y = 1.1
-    body.scale.set(1, 1.15, 0.7)
+    const mat = new THREE.MeshStandardMaterial({ color: 0x050505, roughness: 1, metalness: 0 })
+    const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.2, 1.3, 4, 8), mat)
+    body.position.y = 1.15
+    body.scale.set(1.1, 1.1, 0.6)
     this.entity.add(body)
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.26, 10, 10), mat)
-    head.position.y = 2.0
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.18, 10, 10), mat)
+    head.position.y = 2.15
+    head.scale.set(1, 1.2, 1)
     this.entity.add(head)
-    // faint eyes
-    const eyeMat = new THREE.MeshBasicMaterial({ color: 0xfff2c0 })
-    for (const sx of [-0.09, 0.09]) {
-      const eye = new THREE.Mesh(new THREE.SphereGeometry(0.035, 6, 6), eyeMat)
-      eye.position.set(sx, 2.02, 0.22)
+    for (const x of [-0.26, 0.26]) {
+      const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.05, 1.1, 3, 6), mat)
+      arm.position.set(x, 1.15, 0)
+      arm.rotation.z = x > 0 ? -0.05 : 0.05
+      this.entity.add(arm)
+    }
+    const eyeMat = new THREE.MeshBasicMaterial({ color: 0xfff2c0, toneMapped: false })
+    for (const sx of [-0.06, 0.06]) {
+      const eye = new THREE.Mesh(new THREE.SphereGeometry(0.022, 6, 6), eyeMat)
+      eye.position.set(sx, 2.17, 0.16)
       this.entity.add(eye)
     }
     this.entity.visible = false
@@ -326,9 +516,13 @@ export class BackroomsEngine {
   private setupComposer() {
     this.composer = new EffectComposer(this.renderer)
     this.composer.addPass(new RenderPass(this.scene, this.camera))
-    this.afterimage = new AfterimagePass(0.82)
+    this.bloom = new UnrealBloomPass(new THREE.Vector2(512, 512), 0.28, 0.3, 0.95)
+    this.composer.addPass(this.bloom)
+    this.afterimage = new AfterimagePass(0.55)
     this.afterimage.enabled = this.settings.motionBlur
     this.composer.addPass(this.afterimage)
+    // tone mapping + sRGB conversion (this was missing — the image stayed in linear space and looked black)
+    this.composer.addPass(new OutputPass())
     this.vhsPass = new ShaderPass(VHSShader)
     this.vhsPass.uniforms.enabled.value = this.settings.vhs ? 1 : 0
     this.composer.addPass(this.vhsPass)
@@ -341,16 +535,15 @@ export class BackroomsEngine {
 
   private buildChunk(ccx: number, ccy: number): Chunk {
     const group = new THREE.Group()
-    const fixtures: THREE.Vector3[] = []
+    const fixtures: Fixture[] = []
+    const flickerPanels: Chunk["flickerPanels"] = []
     const startX = ccx * CHUNK
     const startY = ccy * CHUNK
 
-    // dominant theme of this chunk (for tinting floor/ceiling/fog of special rooms)
     const midCell = getCell(startX + (CHUNK >> 1), startY + (CHUNK >> 1))
     const theme = midCell.special ? midCell.theme : "office"
     const colors = THEME_COLORS[theme]
 
-    // floor
     const floorGeo = new THREE.PlaneGeometry(CHUNK * CELL, CHUNK * CELL)
     const floorMat = this.floorMat.clone()
     floorMat.color = new THREE.Color(colors.floor)
@@ -359,23 +552,19 @@ export class BackroomsEngine {
     floor.position.set((startX + CHUNK / 2 - 0.5) * CELL, 0, (startY + CHUNK / 2 - 0.5) * CELL)
     group.add(floor)
 
-    // ceiling
-    const ceil = new THREE.Mesh(floorGeo.clone(), (() => {
-      const m = this.ceilMat.clone()
-      m.color = new THREE.Color(colors.ceil)
-      return m
-    })())
+    const ceilMat = this.ceilMat.clone()
+    ceilMat.color = new THREE.Color(colors.ceil)
+    const ceil = new THREE.Mesh(floorGeo.clone(), ceilMat)
     ceil.rotation.x = Math.PI / 2
     ceil.position.set((startX + CHUNK / 2 - 0.5) * CELL, WALL_HEIGHT, (startY + CHUNK / 2 - 0.5) * CELL)
     group.add(ceil)
 
-    // gather wall cells + light cells
     const wallMatrices: THREE.Matrix4[] = []
     const wallColors: THREE.Color[] = []
-    const panelMatrices: THREE.Matrix4[] = []
-    const panelColors: THREE.Color[] = []
+    const panels: { m: THREE.Matrix4; c: THREE.Color; fixture: Fixture | null }[] = []
     const m = new THREE.Matrix4()
     const wallBaseColor = new THREE.Color(colors.wall)
+    const lightColor = new THREE.Color(colors.light)
 
     for (let ly = 0; ly < CHUNK; ly++) {
       for (let lx = 0; lx < CHUNK; lx++) {
@@ -386,102 +575,87 @@ export class BackroomsEngine {
         if (isWall(cx, cy)) {
           m.makeTranslation(x, WALL_HEIGHT / 2, z)
           wallMatrices.push(m.clone())
-          const tint = 0.82 + hash2(cx, cy, 700) * 0.3
+          const tint = 0.86 + hash2(cx, cy, 700) * 0.2
           wallColors.push(wallBaseColor.clone().multiplyScalar(tint))
-        } else {
-          // ceiling light on a lattice over open cells
-          if (cx % 2 === 0 && cy % 2 === 0) {
-            const dead = cell.dark && hash2(cx, cy, 404) > 0.4
-            m.makeTranslation(x, WALL_HEIGHT - 0.05, z)
-            panelMatrices.push(m.clone())
-            const lc = new THREE.Color(colors.light)
-            panelColors.push(dead ? lc.multiplyScalar(0.04) : lc.multiplyScalar(0.9))
-            if (!dead) fixtures.push(new THREE.Vector3(x, WALL_HEIGHT - 0.2, z))
+        } else if ((cx + cy) % 2 === 0 || cell.special) {
+          // a light panel over most open cells (checkerboard keeps it from feeling tiled)
+          const dead = (cell.dark && hash2(cx, cy, 404) > 0.35) || hash2(cx, cy, 405) > 0.93
+          const rot = hash2(cx, cy, 77) > 0.5 ? Math.PI / 2 : 0
+          m.makeRotationY(rot).setPosition(x, WALL_HEIGHT - 0.02, z)
+          const c = dead ? new THREE.Color(0x1a1810) : lightColor.clone()
+          let fixture: Fixture | null = null
+          if (!dead) {
+            fixture = { pos: new THREE.Vector3(x, WALL_HEIGHT - 0.25, z), flicker: hash2(cx, cy, 9) }
+            fixtures.push(fixture)
           }
+          panels.push({ m: m.clone(), c, fixture })
         }
       }
     }
 
     if (wallMatrices.length) {
-      const wm = this.wallMat.clone()
-      const inst = new THREE.InstancedMesh(this.wallGeo, wm, wallMatrices.length)
-      inst.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(wallMatrices.length * 3), 3)
+      const inst = new THREE.InstancedMesh(this.wallGeo, this.wallMat, wallMatrices.length)
       for (let i = 0; i < wallMatrices.length; i++) {
         inst.setMatrixAt(i, wallMatrices[i])
         inst.setColorAt(i, wallColors[i])
       }
-      inst.castShadow = false
-      inst.receiveShadow = false
       group.add(inst)
     }
 
-    if (panelMatrices.length) {
-      const pm = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false })
-      const inst = new THREE.InstancedMesh(this.panelGeo, pm, panelMatrices.length)
-      inst.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(panelMatrices.length * 3), 3)
-      for (let i = 0; i < panelMatrices.length; i++) {
-        inst.setMatrixAt(i, panelMatrices[i])
-        inst.setColorAt(i, panelColors[i])
-      }
+    if (panels.length) {
+      const inst = new THREE.InstancedMesh(this.panelGeo, this.panelMat, panels.length)
+      panels.forEach((p, i) => {
+        inst.setMatrixAt(i, p.m)
+        inst.setColorAt(i, p.c)
+        if (p.fixture && p.fixture.flicker > FLICKER_T) {
+          flickerPanels.push({ mesh: inst, index: i, base: p.c.clone(), fixture: p.fixture })
+        }
+      })
       group.add(inst)
     }
 
-    // special-room props
     if (theme === "tv") this.addTVRoom(group, startX, startY)
     if (theme === "playroom") this.addPlayroom(group, startX, startY)
     if (theme === "pool") this.addPool(group, startX, startY)
 
     this.scene.add(group)
-    return { key: this.chunkKey(ccx, ccy), group, fixtures }
+    return { key: this.chunkKey(ccx, ccy), group, fixtures, flickerPanels }
   }
 
   private addTVRoom(group: THREE.Group, sx: number, sy: number) {
     const { x, z } = cellToWorld(sx + (CHUNK >> 1), sy + (CHUNK >> 1))
-    // chair
     const chair = new THREE.Mesh(
       new THREE.BoxGeometry(0.6, 0.9, 0.6),
       new THREE.MeshStandardMaterial({ color: 0x2a2620, roughness: 1 }),
     )
     chair.position.set(x, 0.45, z + 1)
     group.add(chair)
-    // tv playing static
     const tvBody = new THREE.Mesh(
       new THREE.BoxGeometry(1.0, 0.8, 0.8),
       new THREE.MeshStandardMaterial({ color: 0x1a1a18, roughness: 0.8 }),
     )
     tvBody.position.set(x, 0.7, z - 1.5)
     group.add(tvBody)
-    const staticTex = this.makeStaticTexture()
     const screen = new THREE.Mesh(
       new THREE.PlaneGeometry(0.8, 0.6),
-      new THREE.MeshBasicMaterial({ map: staticTex, toneMapped: false }),
+      new THREE.MeshBasicMaterial({ map: this.makeStaticTexture(), toneMapped: false }),
     )
     screen.position.set(x, 0.75, z - 1.09)
     group.add(screen)
-    const glow = new THREE.PointLight(0xbfcfff, 1.2, 6, 2)
-    glow.position.set(x, 0.8, z - 1)
+    const glow = new THREE.PointLight(0xbfcfff, 4, 6, 2)
+    glow.position.set(x, 0.8, z - 0.8)
     group.add(glow)
   }
 
+  private staticTextures: { tex: THREE.CanvasTexture; ctx: CanvasRenderingContext2D }[] = []
   private makeStaticTexture() {
-    const c = document.createElement("canvas")
-    c.width = c.height = 64
-    const ctx = c.getContext("2d")!
-    const img = ctx.createImageData(64, 64)
-    for (let i = 0; i < img.data.length; i += 4) {
-      const v = Math.random() * 255
-      img.data[i] = img.data[i + 1] = img.data[i + 2] = v
-      img.data[i + 3] = 255
-    }
-    ctx.putImageData(img, 0, 0)
+    const { c, ctx } = this.canvas(64, 64)
     const tex = new THREE.CanvasTexture(c)
     tex.colorSpace = THREE.SRGBColorSpace
     this.textures.push(tex)
-    // store for animation
     this.staticTextures.push({ tex, ctx })
     return tex
   }
-  private staticTextures: { tex: THREE.CanvasTexture; ctx: CanvasRenderingContext2D }[] = []
 
   private addPlayroom(group: THREE.Group, sx: number, sy: number) {
     const { x, z } = cellToWorld(sx + (CHUNK >> 1), sy + (CHUNK >> 1))
@@ -501,13 +675,7 @@ export class BackroomsEngine {
     const { x, z } = cellToWorld(sx + (CHUNK >> 1), sy + (CHUNK >> 1))
     const water = new THREE.Mesh(
       new THREE.PlaneGeometry(CHUNK * CELL * 0.7, CHUNK * CELL * 0.7),
-      new THREE.MeshStandardMaterial({
-        color: 0x3fa8d8,
-        transparent: true,
-        opacity: 0.55,
-        roughness: 0.15,
-        metalness: 0.3,
-      }),
+      new THREE.MeshStandardMaterial({ color: 0x3fa8d8, transparent: true, opacity: 0.55, roughness: 0.1, metalness: 0.3 }),
     )
     water.rotation.x = -Math.PI / 2
     water.position.set(x, 0.06, z)
@@ -526,47 +694,39 @@ export class BackroomsEngine {
       for (let dx = -r; dx <= r; dx++) {
         const key = this.chunkKey(ccx + dx, ccy + dy)
         needed.add(key)
-        if (!this.chunks.has(key)) {
-          this.chunks.set(key, this.buildChunk(ccx + dx, ccy + dy))
-        }
+        if (!this.chunks.has(key)) this.chunks.set(key, this.buildChunk(ccx + dx, ccy + dy))
       }
     }
-    // remove far chunks
     for (const [key, chunk] of this.chunks) {
       if (!needed.has(key)) {
         this.disposeChunk(chunk)
         this.chunks.delete(key)
       }
     }
-    // rebuild active fixtures list
     this.activeFixtures = []
-    for (const chunk of this.chunks.values()) {
-      for (const f of chunk.fixtures) this.activeFixtures.push(f)
-    }
+    for (const chunk of this.chunks.values()) for (const f of chunk.fixtures) this.activeFixtures.push(f)
   }
 
   private disposeChunk(chunk: Chunk) {
     this.scene.remove(chunk.group)
     chunk.group.traverse((o) => {
       const mesh = o as THREE.Mesh
-      if (mesh.geometry && mesh.geometry !== this.wallGeo && mesh.geometry !== this.panelGeo) {
-        mesh.geometry.dispose()
-      }
-      const mat = (mesh as any).material
-      if (mat && mat !== this.wallMat && mat !== this.floorMat && mat !== this.ceilMat) {
-        if (Array.isArray(mat)) mat.forEach((mm) => mm.dispose())
-        else mat.dispose()
-      }
+      if (mesh.geometry && mesh.geometry !== this.wallGeo && mesh.geometry !== this.panelGeo) mesh.geometry.dispose()
+      const mat = (mesh as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined
+      const shared = [this.wallMat, this.floorMat, this.ceilMat, this.panelMat] as THREE.Material[]
+      if (Array.isArray(mat)) mat.forEach((mm) => !shared.includes(mm) && mm.dispose())
+      else if (mat && !shared.includes(mat)) mat.dispose()
+      if ((o as THREE.InstancedMesh).isInstancedMesh) (o as THREE.InstancedMesh).dispose()
     })
   }
 
   // ---------- collision ----------
   private circleBlocked(x: number, z: number): boolean {
     const r = this.radius
-    const minCx = worldToCell(x - r, z - r)
-    const maxCx = worldToCell(x + r, z + r)
-    for (let cy = minCx.cy; cy <= maxCx.cy; cy++) {
-      for (let cx = minCx.cx; cx <= maxCx.cx; cx++) {
+    const minC = worldToCell(x - r, z - r)
+    const maxC = worldToCell(x + r, z + r)
+    for (let cy = minC.cy; cy <= maxC.cy; cy++) {
+      for (let cx = minC.cx; cx <= maxC.cx; cx++) {
         if (!isWall(cx, cy)) continue
         const { x: wx, z: wz } = cellToWorld(cx, cy)
         const half = CELL / 2
@@ -578,32 +738,88 @@ export class BackroomsEngine {
     return false
   }
 
-  // ---------- entity ----------
-  private hasLineOfSight(from: THREE.Vector3, to: THREE.Vector3): boolean {
-    // DDA across the wall grid
-    const x0 = from.x / CELL + 0.5
-    const y0 = from.z / CELL + 0.5
-    const x1 = to.x / CELL + 0.5
-    const y1 = to.z / CELL + 0.5
-    const dx = x1 - x0
-    const dy = y1 - y0
-    const steps = Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) * 2)
-    for (let i = 1; i < steps; i++) {
-      const t = i / steps
-      const cx = Math.floor(x0 + dx * t)
-      const cy = Math.floor(y0 + dy * t)
-      if (isWall(cx, cy)) return false
-    }
-    return true
+  // ---------- visibility helpers ----------
+  private updateViewInfo() {
+    this.camera.updateMatrixWorld()
+    this.projScreenMatrix.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse)
+    this.frustum.setFromProjectionMatrix(this.projScreenMatrix)
+    this.camera.getWorldPosition(this.camWorld)
+    this.camera.getWorldDirection(this.camDir)
   }
 
+  private isObserved(p: THREE.Vector3) {
+    return this.frustum.containsPoint(p) && lineOfSight(this.camWorld, p)
+  }
+
+  private inFlashlight(p: THREE.Vector3) {
+    if (!this.flashlightOn || this.battery <= 0) return false
+    const to = this.tmpV.copy(p).sub(this.camWorld)
+    const d = to.length()
+    if (d > 20) return false
+    const cos = to.divideScalar(d).dot(this.camDir)
+    // slightly generous cone so it feels fair
+    return cos > Math.cos(Math.PI / 7.5 + 0.06) && lineOfSight(this.camWorld, p)
+  }
+
+  private makeBossContext(): BossContext {
+    return {
+      scene: this.scene,
+      camera: this.camera,
+      player: this.feet,
+      audio: this.audio,
+      rng: this.rng,
+      noise: () => this.noise,
+      isObserved: (p) => this.isObserved(p),
+      inFlashlight: (p) => this.inFlashlight(p),
+      damagePlayer: (amount, from) => this.damage(amount, from),
+      fx: ({ glitch, distort, shake }) => {
+        if (glitch) this.glitchTarget = Math.max(this.glitchTarget, glitch)
+        if (distort) this.distortionTarget = Math.max(this.distortionTarget, distort)
+        if (shake) this.shake = Math.max(this.shake, shake)
+      },
+      setDarkness: (v) => (this.darkness = v),
+      setStatic: (v) => this.audio.setStatic(v),
+      event: (l) => this.callbacks.onEvent?.(l),
+    }
+  }
+
+  // ---------- health ----------
+  private damage(amount: number, _from: THREE.Vector3) {
+    if (this.dead) return
+    const continuous = amount < 5 // per-frame drain (staring) ignores i-frames
+    if (!continuous && this.invuln > 0) return
+    this.health = Math.max(0, this.health - amount)
+    this.sinceHit = 0
+    if (!continuous) {
+      this.invuln = 1.3
+      this.glitchTarget = 1
+      this.shake = 1
+      this.kick = 0.12
+      this.audio.hit()
+      this.callbacks.onDamage?.(amount)
+    }
+    if (this.health <= 0) this.die()
+  }
+
+  private die() {
+    this.dead = true
+    this.glitchTarget = 1
+    this.distortionTarget = 1
+    this.audio.setStatic(1)
+    this.audio.setChase(0)
+    setTimeout(() => this.callbacks.onDeath?.(this.stats()), 900)
+  }
+
+  private stats(): RunStats {
+    return { time: this.playTime, distance: this.totalDistance, tapes: this.tapes }
+  }
+
+  // ---------- ambient lurker ----------
   private findOpenCellNear(originX: number, originZ: number, minR: number, maxR: number): THREE.Vector3 | null {
     for (let attempt = 0; attempt < 30; attempt++) {
       const ang = this.rng() * Math.PI * 2
       const dist = minR + this.rng() * (maxR - minR)
-      const wx = originX + Math.cos(ang) * dist
-      const wz = originZ + Math.sin(ang) * dist
-      const { cx, cy } = worldToCell(wx, wz)
+      const { cx, cy } = worldToCell(originX + Math.cos(ang) * dist, originZ + Math.sin(ang) * dist)
       if (!isWall(cx, cy)) {
         const { x, z } = cellToWorld(cx, cy)
         return new THREE.Vector3(x, 0, z)
@@ -615,13 +831,11 @@ export class BackroomsEngine {
   private spawnEntity() {
     const spot = this.findOpenCellNear(this.pos.x, this.pos.z, 16, 30)
     if (!spot) return
-    // prefer somewhere currently out of sight for a "it was always there" feel
     this.entityPos.copy(spot)
     this.entity.position.copy(spot)
     this.entity.visible = true
     this.entityActive = true
     this.entityState = "lurk"
-    this.entityTimer = 0
     this.stareTimer = 0
     this.losBrokenTimer = 0
     this.callbacks.onEvent?.("a figure")
@@ -631,115 +845,75 @@ export class BackroomsEngine {
   private despawnEntity() {
     this.entity.visible = false
     this.entityActive = false
-    this.entitySpawnCooldown = 16 + this.rng() * 26
+    this.entitySpawnCooldown = 20 + this.rng() * 30
+    if (this.chaseIntensity > 0) this.callbacks.onChaseChange?.(false)
     this.setChase(0)
   }
 
   private updateEntity(dt: number) {
+    if (this.phase !== "explore") {
+      if (this.entityActive) this.despawnEntity()
+      return
+    }
     if (!this.entityActive) {
       this.entitySpawnCooldown -= dt
-      if (this.entitySpawnCooldown <= 0 && this.rng() < 0.4) {
-        this.spawnEntity()
-      } else if (this.entitySpawnCooldown <= 0) {
-        this.entitySpawnCooldown = 8 + this.rng() * 12
+      if (this.entitySpawnCooldown <= 0) {
+        if (this.rng() < 0.4) this.spawnEntity()
+        else this.entitySpawnCooldown = 8 + this.rng() * 12
       }
       return
     }
 
-    this.entityTimer += dt
-    const toPlayer = this.tmpV.copy(this.pos).setY(0).sub(this.entityPos.clone().setY(0))
+    const toPlayer = this.tmpV.set(this.pos.x - this.entityPos.x, 0, this.pos.z - this.entityPos.z)
     const dist = toPlayer.length()
     toPlayer.normalize()
-
-    // face the player
     this.entity.lookAt(this.pos.x, this.entity.position.y, this.pos.z)
 
-    // is the entity visible on screen and roughly centered?
-    this.projScreenMatrix.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse)
-    this.frustum.setFromProjectionMatrix(this.projScreenMatrix)
-    const headPos = this.tmpV.copy(this.entityPos).setY(1.8)
-    const inView = this.frustum.containsPoint(headPos)
-    const los = this.hasLineOfSight(this.camera.getWorldPosition(new THREE.Vector3()), this.tmpV.copy(this.entityPos).setY(1.6))
-    const seen = inView && los
-
-    // center-of-screen dot product for "staring"
-    const camDir = this.camera.getWorldDirection(new THREE.Vector3())
-    const toEnt = this.entityPos.clone().setY(1.6).sub(this.camera.getWorldPosition(new THREE.Vector3())).normalize()
-    const centered = camDir.dot(toEnt) > 0.93
+    const head = new THREE.Vector3(this.entityPos.x, 1.8, this.entityPos.z)
+    const seen = this.isObserved(head)
+    const toEnt = head.clone().sub(this.camWorld).normalize()
+    const centered = this.camDir.dot(toEnt) > 0.93
 
     if (this.entityState === "lurk") {
-      // drift slowly, peek around
       this.entityPos.addScaledVector(toPlayer, dt * 0.4)
       this.entity.position.lerp(this.entityPos, 0.2)
-
       if (seen && centered) {
         this.stareTimer += dt
-        // sometimes vanish when stared at from afar
         if (dist > 18 && this.rng() < dt * 0.5) {
           this.callbacks.onEvent?.("gone")
           this.glitchTarget = 1
           this.despawnEntity()
           return
         }
-        if (this.stareTimer > 2.6 || dist < 6) {
-          this.entityState = "chase"
-          this.callbacks.onChaseChange?.(true)
-          this.audio.thump()
-        }
       } else {
         this.stareTimer = Math.max(0, this.stareTimer - dt * 0.5)
       }
-      if (dist < 6) {
+      if (this.stareTimer > 2.6 || dist < 6) {
         this.entityState = "chase"
         this.callbacks.onChaseChange?.(true)
         this.audio.thump()
       }
-      // occasional whisper while lurking
       if (this.rng() < dt * 0.15) this.audio.whisper()
-    } else if (this.entityState === "chase") {
-      const speed = 4.2
-      // move toward player, attempt to respect walls
-      const next = this.entityPos.clone().addScaledVector(toPlayer, dt * speed)
-      const { cx, cy } = worldToCell(next.x, next.z)
-      if (!isWall(cx, cy)) {
-        this.entityPos.copy(next)
-      } else {
-        // try sliding on one axis
-        const altX = this.entityPos.clone()
-        altX.x = next.x
-        if (!isWall(worldToCell(altX.x, altX.z).cx, worldToCell(altX.x, altX.z).cy)) this.entityPos.copy(altX)
-        else {
-          const altZ = this.entityPos.clone()
-          altZ.z = next.z
-          if (!isWall(worldToCell(altZ.x, altZ.z).cx, worldToCell(altZ.x, altZ.z).cy)) this.entityPos.copy(altZ)
-        }
-      }
+    } else {
+      const next = this.entityPos.clone().addScaledVector(toPlayer, dt * 4.2)
+      const c = worldToCell(next.x, next.z)
+      if (!isWall(c.cx, c.cy)) this.entityPos.copy(next)
       this.entity.position.lerp(this.entityPos, 0.4)
-
-      // chase intensity scales with closeness
       const target = THREE.MathUtils.clamp(1 - (dist - 4) / 24, 0.3, 1)
       this.setChase(target)
-      this.distortionTarget = Math.max(this.distortionTarget, target * 0.7)
-      this.audio.distantFootstep()
-
-      // escape by breaking line of sight
-      if (!los) {
+      if (this.rng() < dt * 3) this.audio.distantFootstep()
+      if (!lineOfSight(this.camWorld, head)) {
         this.losBrokenTimer += dt
         if (this.losBrokenTimer > 4) {
           this.callbacks.onEvent?.("lost it")
-          this.callbacks.onChaseChange?.(false)
           this.despawnEntity()
           return
         }
-      } else {
-        this.losBrokenTimer = 0
-      }
-
-      // caught — soft reset (no death screen, just a violent glitch + relocation)
+      } else this.losBrokenTimer = 0
       if (dist < 1.2) {
+        // the lurker only scares — it vanishes on contact
         this.glitchTarget = 1
         this.audio.thump()
-        this.callbacks.onChaseChange?.(false)
         this.despawnEntity()
       }
     }
@@ -750,58 +924,181 @@ export class BackroomsEngine {
     this.audio.setChase(v)
   }
 
-  // ---------- exit ----------
-  private maybeSpawnExit() {
-    if (this.exitFound || this.exitMesh) return
-    if (this.totalDistance < 500) return
-    // rare chance, scaling slowly with how far you've wandered
-    const chance = Math.min(0.02, 0.002 + this.totalDistance / 400000)
-    if (this.rng() < chance) {
-      const spot = this.findOpenCellNear(this.pos.x, this.pos.z, 10, 18)
-      if (!spot) return
-      this.spawnExit(spot)
+  // ---------- tapes / bosses / exit ----------
+  private spawnTape() {
+    const origin = worldToCell(this.pos.x, this.pos.z)
+    const c = pickReachableCell(origin, 7, 11, this.rng)
+    if (!c) return
+    const { x, z } = cellToWorld(c.cx, c.cy)
+    const g = new THREE.Group()
+    // cassette
+    const shell = new THREE.Mesh(
+      new THREE.BoxGeometry(0.38, 0.05, 0.22),
+      new THREE.MeshStandardMaterial({ color: 0x141414, roughness: 0.5 }),
+    )
+    shell.position.y = 0.025
+    g.add(shell)
+    const label = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.26, 0.09),
+      new THREE.MeshStandardMaterial({ color: 0xe8e2cc, roughness: 0.9 }),
+    )
+    label.rotation.x = -Math.PI / 2
+    label.position.set(0, 0.051, -0.03)
+    g.add(label)
+    this.tapeLed = new THREE.MeshBasicMaterial({ color: 0xff2020, toneMapped: false })
+    const led = new THREE.Mesh(new THREE.SphereGeometry(0.03, 8, 8), this.tapeLed)
+    led.position.set(0.13, 0.08, 0.07)
+    g.add(led)
+    const glow = new THREE.PointLight(0xff3020, 3, 5, 2)
+    glow.position.y = 0.4
+    g.add(glow)
+    g.position.set(x + (this.rng() - 0.5) * 1.5, 0, z + (this.rng() - 0.5) * 1.5)
+    g.rotation.y = this.rng() * Math.PI * 2
+    this.tape = g
+    this.tapePos.copy(g.position)
+    this.scene.add(g)
+  }
+
+  private removeTape() {
+    if (!this.tape) return
+    this.scene.remove(this.tape)
+    this.tape.traverse((o) => {
+      const m = o as THREE.Mesh
+      m.geometry?.dispose()
+      ;(m.material as THREE.Material | undefined)?.dispose?.()
+    })
+    this.tape = null
+    this.tapeLed = null
+  }
+
+  private collectTape() {
+    this.removeTape()
+    this.tapes++
+    this.audio.tapePickup()
+    this.audio.setStatic(0)
+    this.glitchTarget = 1
+    this.callbacks.onEvent?.(`tape ${this.tapes}/${TAPES_TOTAL}`)
+    const ctx = this.bossCtx
+    if (this.tapes === 1) this.queueBoss(() => new Howler(ctx))
+    else if (this.tapes === 2) this.queueBoss(() => new Grin(ctx))
+    else {
+      this.spawnExit()
+      this.queueBoss(() => new StretchedMan(ctx))
     }
   }
 
-  private spawnExit(spot: THREE.Vector3) {
-    const g = new THREE.Group()
-    // a doorway with bright white light behind it
-    const frame = new THREE.Mesh(
-      new THREE.BoxGeometry(1.6, 2.6, 0.3),
-      new THREE.MeshStandardMaterial({ color: 0x202020, roughness: 1 }),
-    )
-    frame.position.y = 1.3
-    g.add(frame)
-    const opening = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.0, 2.2),
-      new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }),
-    )
-    opening.position.set(0, 1.2, 0.18)
-    g.add(opening)
-    const exitLight = new THREE.PointLight(0xffffff, 3, 16, 2)
-    exitLight.position.set(0, 1.5, 1)
-    g.add(exitLight)
-    // green EXIT sign
-    const sign = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.8, 0.25),
-      new THREE.MeshBasicMaterial({ color: 0x39ff9e, toneMapped: false }),
-    )
-    sign.position.set(0, 2.5, 0.2)
-    g.add(sign)
-    g.position.copy(spot)
-    this.exitMesh = g
-    this.exitPos.copy(spot)
-    this.scene.add(g)
-    this.callbacks.onEvent?.("light ahead")
+  private queueBoss(make: () => Boss) {
+    this.phase = this.tapes >= TAPES_TOTAL ? "final" : "boss"
+    this.pendingBoss = make
+    this.bossDelay = 2.2
+    this.objective = "something heard that"
+    this.hint = null
     this.audio.thump()
   }
 
+  private updateObjective(dt: number, t: number) {
+    // start a queued boss after a short beat of silence
+    if (this.pendingBoss) {
+      this.bossDelay -= dt
+      if (this.bossDelay <= 0) {
+        this.boss = this.pendingBoss()
+        this.pendingBoss = null
+        this.callbacks.onBossIntro?.(this.boss.name, this.boss.subtitle)
+        this.audio.stinger()
+        this.glitchTarget = 1
+        this.objective = this.phase === "final" ? "reach the exit" : "survive"
+        this.hint = this.boss.hint
+        this.callbacks.onChaseChange?.(true)
+      }
+    }
+
+    if (this.boss) {
+      this.boss.update(dt, t)
+      if (this.boss instanceof StretchedMan && this.exitMesh) {
+        const d = this.feet.distanceTo(this.tmpV.set(this.exitPos.x, 0, this.exitPos.z))
+        this.boss.exitProgress = THREE.MathUtils.clamp(1 - d / this.exitStartDist, 0, 1)
+      }
+      if (this.boss.finished) {
+        this.boss.dispose()
+        this.boss = null
+        this.phase = "explore"
+        this.objective = "find the tapes"
+        this.hint = null
+        this.darkness = 0
+        this.health = Math.min(100, this.health + 35)
+        this.tapeSpawnDelay = 4
+        this.callbacks.onChaseChange?.(false)
+        this.callbacks.onEvent?.("it's quiet again")
+      }
+      this.setChase(this.boss ? 0.65 : 0)
+    }
+
+    if (this.phase === "explore") {
+      if (!this.tape) {
+        this.tapeSpawnDelay -= dt
+        if (this.tapeSpawnDelay <= 0) this.spawnTape()
+      } else {
+        // blink the record LED, and let static grow as you close in
+        const d = Math.hypot(this.tapePos.x - this.pos.x, this.tapePos.z - this.pos.z)
+        this.tapeLed?.color.setScalar(0).setRGB(Math.sin(t * 6) > 0 ? 3 : 0.3, 0.05, 0.05)
+        this.tape.rotation.y += dt * 0.2
+        this.audio.setStatic(Math.pow(THREE.MathUtils.clamp(1 - d / 30, 0, 1), 2) * 0.7)
+        if (d < 1.3) this.collectTape()
+      }
+    }
+
+    if (this.exitMesh) {
+      const sign = this.exitMesh.userData.sign as THREE.MeshBasicMaterial
+      sign.color.setRGB(0.25, Math.sin(t * 3) > -0.6 ? 2.2 : 0.4, 0.8)
+      this.checkExit()
+    }
+  }
+
+  private spawnExit() {
+    const origin = worldToCell(this.pos.x, this.pos.z)
+    const c = pickReachableCell(origin, 9, 13, this.rng) ?? pickReachableCell(origin, 3, 9, this.rng)
+    if (!c) return
+    const spot = new THREE.Vector3(cellToWorld(c.cx, c.cy).x, 0, cellToWorld(c.cx, c.cy).z)
+    const g = new THREE.Group()
+    const frameMat = new THREE.MeshStandardMaterial({ color: 0x3a3428, roughness: 0.8 })
+    for (const [w, h, x, y] of [
+      [0.12, 2.3, -0.62, 1.15],
+      [0.12, 2.3, 0.62, 1.15],
+      [1.36, 0.14, 0, 2.33],
+    ]) {
+      const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.25), frameMat)
+      b.position.set(x, y, 0)
+      g.add(b)
+    }
+    const opening = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.12, 2.2),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(4, 4, 3.8), toneMapped: false, side: THREE.DoubleSide }),
+    )
+    opening.position.set(0, 1.1, 0)
+    g.add(opening)
+    const exitLight = new THREE.PointLight(0xffffff, 30, 18, 1.6)
+    exitLight.position.set(0, 1.5, 0.8)
+    g.add(exitLight)
+    const signMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.25, 2.2, 0.8), toneMapped: false })
+    const sign = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.2, 0.06), signMat)
+    sign.position.set(0, 2.62, 0)
+    g.add(sign)
+    g.userData.sign = signMat
+    g.position.copy(spot)
+    g.lookAt(this.pos.x, 0, this.pos.z)
+    this.exitMesh = g
+    this.exitPos.copy(spot)
+    this.exitStartDist = Math.max(8, Math.hypot(spot.x - this.pos.x, spot.z - this.pos.z))
+    this.scene.add(g)
+  }
+
   private checkExit() {
-    if (!this.exitMesh || this.exitFound) return
-    const d = this.tmpV.copy(this.pos).setY(0).distanceTo(this.exitPos.clone().setY(0))
-    if (d < 1.6) {
+    if (!this.exitMesh || this.exitFound || this.dead) return
+    const d = Math.hypot(this.pos.x - this.exitPos.x, this.pos.z - this.exitPos.z)
+    if (d < 1.5) {
       this.exitFound = true
-      this.callbacks.onExit?.()
+      this.audio.setStatic(0)
+      this.callbacks.onExit?.(this.stats())
     }
   }
 
@@ -812,27 +1109,20 @@ export class BackroomsEngine {
       this.eventTimer = 8 + this.rng() * 20
       const r = this.rng()
       if (r < 0.25) {
-        this.callbacks.onEvent?.("the lights")
+        this.globalFlicker = 0.9
         this.glitchTarget = Math.max(this.glitchTarget, 0.5)
         this.audio.flickerPop()
       } else if (r < 0.45) {
-        this.callbacks.onEvent?.("a whisper")
         this.audio.whisper()
       } else if (r < 0.6) {
-        this.callbacks.onEvent?.("footsteps")
         this.audio.distantFootstep()
         setTimeout(() => this.audio.distantFootstep(), 360)
         setTimeout(() => this.audio.distantFootstep(), 700)
       } else if (r < 0.72) {
-        this.callbacks.onEvent?.("distortion")
         this.distortionTarget = Math.max(this.distortionTarget, 0.6)
       } else if (r < 0.82) {
-        this.callbacks.onEvent?.("a sound")
         this.audio.metallic()
-      } else if (r < 0.9 && !this.entityActive) {
-        this.spawnEntity()
       }
-      // else: long silence (nothing)
     }
 
     this.randomSfxTimer -= dt
@@ -841,71 +1131,77 @@ export class BackroomsEngine {
       const r = this.rng()
       if (r < 0.4) this.audio.metallic()
       else if (r < 0.7) this.audio.distantFootstep()
-      // else silence
     }
   }
 
-  // ---------- main loop ----------
+  // ---------- player ----------
   private updatePlayer(dt: number) {
     const sprintHeld = (this.keys.has("shift") || this.touchSprint) && this.stamina > 1
-    this.crouching = this.keys.has("control") || this.touchCrouch
+    this.crouching = this.keys.has("control") || this.keys.has("c") || this.touchCrouch
 
     let forward = 0
     let strafe = 0
-    if (this.keys.has("w")) forward += 1
-    if (this.keys.has("s")) forward -= 1
-    if (this.keys.has("d")) strafe += 1
-    if (this.keys.has("a")) strafe -= 1
-    // touch joystick
+    if (this.keys.has("w") || this.keys.has("arrowup")) forward += 1
+    if (this.keys.has("s") || this.keys.has("arrowdown")) forward -= 1
+    if (this.keys.has("d") || this.keys.has("arrowright")) strafe += 1
+    if (this.keys.has("a") || this.keys.has("arrowleft")) strafe -= 1
     if (Math.abs(this.touchMove.y) > 0.05) forward += -this.touchMove.y
     if (Math.abs(this.touchMove.x) > 0.05) strafe += this.touchMove.x
     forward = Math.max(-1, Math.min(1, forward))
     strafe = Math.max(-1, Math.min(1, strafe))
 
     const moving = forward !== 0 || strafe !== 0
+    const sprinting = sprintHeld && !this.crouching && moving
     let speed = this.crouching ? 1.7 : 3.0
-    if (sprintHeld && !this.crouching && moving) speed = 5.4
+    if (sprinting) speed = 5.4
+    this.noise = !moving ? 0 : sprinting ? 1 : this.crouching ? 0.08 : 0.4
 
-    // stamina
-    if (sprintHeld && moving && !this.crouching) {
-      this.stamina = Math.max(0, this.stamina - dt * 22)
-    } else {
-      this.stamina = Math.min(100, this.stamina + dt * 12)
-    }
-    this.callbacks.onStamina?.(this.stamina)
+    if (sprinting) this.stamina = Math.max(0, this.stamina - dt * 22)
+    else this.stamina = Math.min(100, this.stamina + dt * 12)
 
-    // direction relative to yaw
     const sinY = Math.sin(this.yaw)
     const cosY = Math.cos(this.yaw)
     let dx = 0
     let dz = 0
     if (moving) {
-      // forward vector (-z), strafe (x)
       const len = Math.hypot(forward, strafe) || 1
-      const fx = (-sinY * forward + cosY * strafe) / len
-      const fz = (-cosY * forward - sinY * strafe) / len
-      dx = fx * speed * dt
-      dz = fz * speed * dt
+      dx = ((-sinY * forward + cosY * strafe) / len) * speed * dt
+      dz = ((-cosY * forward - sinY * strafe) / len) * speed * dt
     }
-
-    // collision-resolved movement, per axis
     const nx = this.pos.x + dx
     if (!this.circleBlocked(nx, this.pos.z)) this.pos.x = nx
     const nz = this.pos.z + dz
     if (!this.circleBlocked(this.pos.x, nz)) this.pos.z = nz
-
+    this.feet.set(this.pos.x, 0, this.pos.z)
     this.totalDistance += Math.hypot(dx, dz)
 
-    // head bob + footsteps
+    // health regen when left alone for a while
+    this.invuln = Math.max(0, this.invuln - dt)
+    this.sinceHit += dt
+    if (this.sinceHit > 6 && !this.dead) this.health = Math.min(100, this.health + dt * 4)
+
+    // flashlight battery
+    if (this.flashlightOn) {
+      this.battery = Math.max(0, this.battery - dt / 75)
+      if (this.battery <= 0) {
+        this.flashlightOn = false
+        this.audio.flickerPop()
+        this.callbacks.onEvent?.("battery dead")
+      }
+    } else {
+      this.battery = Math.min(1, this.battery + dt / 28)
+    }
+    // dying batteries stutter
+    const lowFlicker = this.battery < 0.15 && Math.sin(this.playTime * 30) > 0.6 ? 0.2 : 1
+    this.flashlight.intensity = this.flashlightOn ? 55 * lowFlicker : 0
+
     const targetEye = this.crouching ? 1.0 : 1.6
     this.eyeHeight += (targetEye - this.eyeHeight) * Math.min(1, dt * 8)
     if (moving) {
-      const bobSpeed = sprintHeld ? 13 : 8
-      this.bobPhase += dt * bobSpeed
+      this.bobPhase += dt * (sprintHeld ? 13 : 8)
       this.stepTimer -= dt
-      const stepInterval = sprintHeld ? 0.32 : 0.52
       if (this.stepTimer <= 0) {
-        this.stepTimer = stepInterval
+        this.stepTimer = sprintHeld ? 0.32 : 0.52
         this.audio.footstep(this.crouching ? 0.4 : 1)
       }
     } else {
@@ -914,47 +1210,99 @@ export class BackroomsEngine {
     const bobY = moving ? Math.sin(this.bobPhase * 2) * 0.045 : Math.sin(this.bobPhase) * 0.012
     const bobX = moving ? Math.cos(this.bobPhase) * 0.03 : 0
 
-    // apply camera transform
+    this.shake = Math.max(0, this.shake - dt * 2.5)
+    this.kick = Math.max(0, this.kick - dt * 0.6)
+    const sh = this.shake * this.shake * 0.03
+
     this.camera.position.set(this.pos.x, this.eyeHeight + bobY, this.pos.z)
     this.camera.rotation.order = "YXZ"
-    this.camera.rotation.y = this.yaw
-    this.camera.rotation.x = this.pitch
+    this.camera.rotation.y = this.yaw + (this.rng() - 0.5) * sh
+    this.camera.rotation.x = this.pitch + this.kick + (this.rng() - 0.5) * sh
     this.camera.rotation.z = bobX * 0.3 + this.chaseIntensity * Math.sin(this.bobPhase * 3) * 0.02
-    // translate slightly for strafe bob
     this.camera.position.x += Math.cos(this.yaw) * bobX
     this.camera.position.z -= Math.sin(this.yaw) * bobX
   }
 
+  private flickerOf(f: Fixture, t: number) {
+    if (f.flicker <= FLICKER_T) return 1
+    return Math.sin(t * (12 + f.flicker * 20)) + Math.sin(t * 3.1 + f.flicker * 50) > -0.3 ? 1 : 0.08
+  }
+
   private updateLights(dt: number, t: number) {
-    // assign nearest fixtures to dynamic point lights, with flicker
+    // global dim from the Grin + random "the lights" events
+    this.globalFlicker = Math.max(0, this.globalFlicker - dt)
+    const gf = this.globalFlicker > 0 && Math.sin(t * 40) > 0 ? 0.25 : 1
+    const lightScale = (1 - this.darkness * 0.95) * gf
+
+    this.ambient.intensity = 1.15 * (1 - this.darkness * 0.93) * (0.6 + 0.4 * gf)
+    this.panelMat.color.setScalar(PANEL_HDR * lightScale + 0.02)
+
+    // fog follows the room theme and sinks to black in darkness
+    const cell = getCell(worldToCell(this.pos.x, this.pos.z).cx, worldToCell(this.pos.x, this.pos.z).cy)
+    this.fogTarget.setHex(THEME_COLORS[cell.special ? cell.theme : "office"].fog)
+    this.fogColor.lerp(this.fogTarget, Math.min(1, dt * 1.5))
+    const fog = this.scene.fog as THREE.FogExp2
+    fog.color.copy(this.fogColor).multiplyScalar(1 - this.darkness * 0.97)
+    this.renderer.setClearColor(fog.color)
+
     const cam = this.camera.position
-    // sort fixtures by distance (cheap: pick nearest by scanning)
-    const used: { f: THREE.Vector3; d: number }[] = []
+    const used: { f: Fixture; d: number }[] = []
     for (const f of this.activeFixtures) {
-      const d = f.distanceToSquared(cam)
-      if (d > 18 * 18) continue
-      used.push({ f, d })
+      const d = f.pos.distanceToSquared(cam)
+      if (d < 20 * 20) used.push({ f, d })
     }
     used.sort((a, b) => a.d - b.d)
     for (let i = 0; i < this.dynLights.length; i++) {
       const light = this.dynLights[i]
-      if (i < used.length) {
+      if (i < this.activeLightCount && i < used.length) {
         const f = used[i].f
-        light.position.copy(f)
-        // flicker via hashed noise
-        const fl = hash2(Math.round(f.x), Math.round(f.z), 9)
-        let intensity = 2.4
-        if (fl > 0.86) {
-          // flickering fixture
-          const blink = Math.sin(t * (12 + fl * 20)) > -0.2 ? 1 : 0.1
-          intensity *= blink
-          if (blink < 0.5 && this.rng() < dt * 1.5) this.audio.flickerPop()
-        }
-        light.intensity = intensity * this.qualityLightScale
+        light.position.copy(f.pos)
+        const blink = this.flickerOf(f, t)
+        if (blink < 0.5 && i < 3 && this.rng() < dt * 1.5) this.audio.flickerPop()
+        light.intensity = 9 * blink * lightScale * this.qualityLightScale
       } else {
         light.intensity = 0
       }
     }
+    // flicker the visible tubes too, not just the light they cast
+    for (const chunk of this.chunks.values()) {
+      for (const p of chunk.flickerPanels) {
+        const b = this.flickerOf(p.fixture, t)
+        this.tmpColor.copy(p.base).multiplyScalar(b)
+        p.mesh.setColorAt(p.index, this.tmpColor)
+        p.mesh.instanceColor!.needsUpdate = true
+      }
+    }
+  }
+  private tmpColor = new THREE.Color()
+
+  private pushHud(dt: number) {
+    this.hudTimer -= dt
+    if (this.hudTimer > 0) return
+    this.hudTimer = 0.1
+    let signal: HudState["signal"] = null
+    const target = this.tape ? this.tapePos : this.phase === "final" && this.exitMesh ? this.exitPos : null
+    if (target) {
+      const dx = target.x - this.pos.x
+      const dz = target.z - this.pos.z
+      const d = Math.hypot(dx, dz)
+      // camera forward is (-sin yaw, -cos yaw); right is (cos yaw, -sin yaw)
+      const fwd = -Math.sin(this.yaw) * dx + -Math.cos(this.yaw) * dz
+      const right = Math.cos(this.yaw) * dx - Math.sin(this.yaw) * dz
+      signal = { strength: THREE.MathUtils.clamp(1 - d / 50, 0.05, 1), angle: Math.atan2(right, fwd) }
+    }
+    this.callbacks.onHud?.({
+      health: this.health,
+      stamina: this.stamina,
+      battery: this.battery,
+      flashlight: this.flashlightOn,
+      tapes: this.tapes,
+      tapesTotal: TAPES_TOTAL,
+      signal,
+      boss: this.boss ? this.boss.hud() : null,
+      objective: this.objective,
+      hint: this.hint,
+    })
   }
 
   private loop = () => {
@@ -964,27 +1312,27 @@ export class BackroomsEngine {
     const dt = Math.min(0.05, this.clock.getDelta())
     const t = this.clock.elapsedTime
 
-    this.updatePlayer(dt)
-    this.updateChunks()
+    if (!this.dead) {
+      this.playTime += dt
+      this.updatePlayer(dt)
+      this.updateChunks()
+      this.updateViewInfo()
+      this.updateEntity(dt)
+      this.updateObjective(dt, t)
+      this.updateEvents(dt)
+    }
     this.updateLights(dt, t)
-    this.updateEntity(dt)
-    this.updateEvents(dt)
-    this.maybeSpawnExit()
-    this.checkExit()
+    this.pushHud(dt)
 
-    // dust follows camera
     this.dust.position.set(
       Math.floor(this.camera.position.x / 40) * 40,
       0,
       Math.floor(this.camera.position.z / 40) * 40,
     )
     const dpos = this.dust.geometry.attributes.position as THREE.BufferAttribute
-    for (let i = 0; i < dpos.count; i++) {
-      dpos.setY(i, (dpos.getY(i) + dt * 0.05) % WALL_HEIGHT)
-    }
+    for (let i = 0; i < dpos.count; i++) dpos.setY(i, (dpos.getY(i) + dt * 0.05) % WALL_HEIGHT)
     dpos.needsUpdate = true
 
-    // animate TV static
     for (const s of this.staticTextures) {
       if (this.rng() < 0.6) {
         const img = s.ctx.createImageData(64, 64)
@@ -998,8 +1346,13 @@ export class BackroomsEngine {
       }
     }
 
-    // ease post uniforms
-    this.distortionTarget = Math.max(this.chaseIntensity * 0.6, this.distortionTarget * Math.pow(0.4, dt))
+    // low health desaturates and warps the picture
+    const hurt = 1 - this.health / 100
+    this.distortionTarget = Math.max(
+      this.chaseIntensity * 0.5,
+      hurt * 0.4,
+      this.distortionTarget * Math.pow(0.4, dt),
+    )
     this.glitchTarget *= Math.pow(0.05, dt)
     const u = this.vhsPass.uniforms
     u.time.value = t
@@ -1022,18 +1375,25 @@ export class BackroomsEngine {
   setPaused(p: boolean) {
     this.paused = p
     if (p) this.audio.suspend()
-    else this.audio.resume()
+    else {
+      this.audio.resume()
+      // don't let the pause time leak into the next frame
+      this.clock.getDelta()
+    }
   }
 
   toggleFlashlight() {
+    if (!this.flashlightOn && this.battery < 0.05) {
+      this.audio.flickerPop()
+      return
+    }
     this.flashlightOn = !this.flashlightOn
-    this.flashlight.intensity = this.flashlightOn ? 3.2 : 0
+    this.audio.flickerPop()
   }
 
-  // input ----------
   onKeyDown = (e: KeyboardEvent) => {
     const k = e.key.toLowerCase()
-    if (k === "f") this.toggleFlashlight()
+    if (k === "f" && !e.repeat) this.toggleFlashlight()
     this.keys.add(k === " " ? "space" : k)
   }
   onKeyUp = (e: KeyboardEvent) => {
@@ -1054,7 +1414,6 @@ export class BackroomsEngine {
     this.touchCrouch = false
   }
 
-  // touch controls
   setTouchMove(x: number, y: number) {
     this.touchMove.x = x
     this.touchMove.y = y
@@ -1075,6 +1434,7 @@ export class BackroomsEngine {
   // settings ----------
   private chunkRadius = 3
   private qualityLightScale = 1
+  private activeLightCount = 8
 
   applyQuality() {
     const q = this.settings.quality
@@ -1082,23 +1442,28 @@ export class BackroomsEngine {
     if (q === "low") {
       this.renderer.setPixelRatio(dpr * 0.6)
       this.chunkRadius = 2
-      this.scene.fog = new THREE.FogExp2(0x6f6536, 0.07)
-      this.qualityLightScale = 1.1
+      this.scene.fog = new THREE.FogExp2(this.fogColor.getHex(), 0.06)
+      this.qualityLightScale = 1.2
+      this.activeLightCount = 4
       this.dust.visible = false
+      this.bloom.enabled = false
     } else if (q === "medium") {
       this.renderer.setPixelRatio(dpr * 0.85)
       this.chunkRadius = 3
-      this.scene.fog = new THREE.FogExp2(0x6f6536, 0.055)
+      this.scene.fog = new THREE.FogExp2(this.fogColor.getHex(), 0.045)
       this.qualityLightScale = 1
+      this.activeLightCount = 6
       this.dust.visible = true
+      this.bloom.enabled = true
     } else {
       this.renderer.setPixelRatio(dpr)
       this.chunkRadius = 4
-      this.scene.fog = new THREE.FogExp2(0x6f6536, 0.045)
+      this.scene.fog = new THREE.FogExp2(this.fogColor.getHex(), 0.036)
       this.qualityLightScale = 1
+      this.activeLightCount = 8
       this.dust.visible = true
+      this.bloom.enabled = true
     }
-    // force chunk rebuild
     this.currentChunk = { cx: Infinity, cy: Infinity }
   }
 
@@ -1118,6 +1483,7 @@ export class BackroomsEngine {
     this.camera.updateProjectionMatrix()
     this.renderer.setSize(w, h)
     this.composer.setSize(w, h)
+    this.bloom.resolution.set(w / 2, h / 2)
     this.vhsPass.uniforms.resolution.value = [w, h]
   }
 
@@ -1125,11 +1491,15 @@ export class BackroomsEngine {
     this.running = false
     cancelAnimationFrame(this.rafId)
     window.removeEventListener("resize", this.handleResize)
+    this.boss?.dispose()
+    this.boss = null
+    this.removeTape()
     for (const chunk of this.chunks.values()) this.disposeChunk(chunk)
     this.chunks.clear()
     this.textures.forEach((t) => t.dispose())
     this.wallGeo.dispose()
     this.panelGeo.dispose()
+    this.composer.dispose()
     this.renderer.dispose()
     this.audio.dispose()
     if (this.renderer.domElement.parentElement === this.container) {
