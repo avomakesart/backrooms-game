@@ -20,6 +20,7 @@ import {
   type Theme,
 } from "./maze"
 import { LEVELS, type LevelDef } from "./levels"
+import { CHANNELS, TV_COUNT, drawBroadcast, layoutTvs, tvTargets, type TvState } from "./tv"
 import { hash2, makeRng, setWorldSeed } from "./rng"
 import { SAVE_VERSION, type SaveData } from "./save"
 import { PropFactory, clearPropCache, getCellProps } from "./props"
@@ -75,6 +76,7 @@ export interface HudState {
   keypad: { entry: string; status: KeypadStatus } | null
   levelName: string
   collectible: string
+  clock: string
 }
 
 export type KeypadStatus = "idle" | "wrong" | "ok"
@@ -270,6 +272,24 @@ export class BackroomsEngine {
   /** how long the player has hidden in the refuge during the Grin; too long and it kills the breaker */
   private refugeTime = 0
   private refugeDown = 0
+  // the broadcast (TV puzzle)
+  private tv: TvState | null = null
+  private tvTargets: number[] = []
+  private tvGroup = new THREE.Group()
+  private tvScreens: { ctx: CanvasRenderingContext2D; tex: THREE.CanvasTexture; osd: number }[] = []
+  private tvPicture: HTMLCanvasElement | null = null
+  private tvLight: THREE.PointLight | null = null
+  private tvDrawTimer = 0
+  private tvScareTimer = 0
+  /** spare battery pack from the broadcast: the flashlight lasts twice as long */
+  private batteryBonus = false
+  private tapeStaticLevel = 0
+  // liminal touches
+  /** camcorder clock drift — time skips push it backwards */
+  private clockOffset = 0
+  /** while > 0, something walks a step behind you */
+  private followTimer = 0
+  private wasMoving = false
   private facing = new THREE.Vector3(0, 0, -1)
   private props: PropFactory
   /** almond water already drunk — persisted so it doesn't respawn */
@@ -336,6 +356,12 @@ export class BackroomsEngine {
     if (!this.puzzle && this.level === 0) this.puzzle = this.layoutPuzzleNear(8, 12)
     this.scene.add(this.puzzleGroup)
     this.buildPuzzleMeshes()
+    this.tvTargets = tvTargets(this.seed)
+    if (!this.tv && this.level === 0)
+      this.tv = layoutTvs(worldToCell(this.pos.x, this.pos.z), 5, 9, this.tvTargets, this.rng)
+    this.batteryBonus = !!this.tv?.solved
+    this.scene.add(this.tvGroup)
+    this.buildTvMeshes()
 
     window.addEventListener("resize", this.handleResize)
   }
@@ -819,6 +845,17 @@ export class BackroomsEngine {
   }
 
   // ---------- chunk world ----------
+  /** Set dressing for a cell, minus the cells reserved for the TV row and the fuse box. */
+  private propsAt(cx: number, cy: number) {
+    const reserved = (p: { x: number; z: number } | null | undefined) => {
+      if (!p) return false
+      const c = worldToCell(p.x, p.z)
+      return c.cx === cx && c.cy === cy
+    }
+    if (reserved(this.tv) || reserved(this.puzzle?.box)) return []
+    return getCellProps(cx, cy)
+  }
+
   /** "office" means "this level's normal look"; special rooms keep their own palette */
   private themeColors(theme: Theme) {
     return theme === "office" ? this.levelDef.colors : THEME_COLORS[theme]
@@ -925,7 +962,7 @@ export class BackroomsEngine {
     const pickups: Chunk["pickups"] = []
     for (let ly = 0; ly < CHUNK; ly++) {
       for (let lx = 0; lx < CHUNK; lx++) {
-        for (const spec of getCellProps(startX + lx, startY + ly)) {
+        for (const spec of this.propsAt(startX + lx, startY + ly)) {
           if (spec.kind === "almond" && this.collected.has(spec.key)) continue
           // fewer bottles on harder difficulties (deterministic per bottle)
           if (spec.kind === "almond" && hash2(Math.round(spec.x * 10), Math.round(spec.z * 10), 4242) > this.diff.almondChance)
@@ -1065,7 +1102,7 @@ export class BackroomsEngine {
       for (let cx = minC.cx; cx <= maxC.cx; cx++) {
         if (!isWall(cx, cy)) {
           // solid props (chairs, boxes, cones)
-          for (const p of getCellProps(cx, cy)) {
+          for (const p of this.propsAt(cx, cy)) {
             if (p.radius <= 0) continue
             const rr = p.radius + r
             if ((x - p.x) ** 2 + (z - p.z) ** 2 < rr * rr) return true
@@ -1220,6 +1257,27 @@ export class BackroomsEngine {
     this.callbacks.onEvent?.("a figure")
     this.speak(["hello", "are_you_there", "help_me"], spot)
     this.audio.distantFootstep()
+  }
+
+  /** The watching figure, placed close behind the player (used by the broadcast). */
+  private spawnEntityBehind() {
+    for (const dist of [7, 6, 5, 9]) {
+      const x = this.pos.x - this.facing.x * dist
+      const z = this.pos.z - this.facing.z * dist
+      const c = worldToCell(x, z)
+      if (isWall(c.cx, c.cy)) continue
+      const { x: wx, z: wz } = cellToWorld(c.cx, c.cy)
+      this.entityPos.set(wx, 0, wz)
+      this.entity.position.copy(this.entityPos)
+      this.entity.visible = true
+      this.entityActive = true
+      this.entityState = "lurk"
+      this.stareTimer = 0
+      this.losBrokenTimer = 0
+      this.audio.thump()
+      this.speak(["i_see_you", "hello"], this.entityPos)
+      return
+    }
   }
 
   private despawnEntity() {
@@ -1562,7 +1620,8 @@ export class BackroomsEngine {
           this.spawnTape()
           this.callbacks.onEvent?.("the signal moved")
         }
-        if (this.level === 0) this.audio.setStatic(Math.pow(THREE.MathUtils.clamp(1 - d / 30, 0, 1), 2) * 0.7)
+        this.tapeStaticLevel =
+          this.level === 0 ? Math.pow(THREE.MathUtils.clamp(1 - d / 30, 0, 1), 2) * 0.7 : 0
         if (d < 1.3) this.collectTape()
       }
     }
@@ -2001,6 +2060,11 @@ export class BackroomsEngine {
       this.closeKeypad()
       return
     }
+    const tvi = this.nearestTv()
+    if (tvi >= 0) {
+      this.tuneTv(tvi)
+      return
+    }
     const p = this.puzzle
     if (p && !p.restored && Math.hypot(this.pos.x - p.box.x, this.pos.z - p.box.z) < 1.9) {
       if (this.fusesHave() >= FUSES_NEEDED) this.restorePower()
@@ -2133,6 +2197,216 @@ export class BackroomsEngine {
     }
   }
 
+  // ---------- the broadcast (TV puzzle) ----------
+  private tvWorldPos(i: number) {
+    const t = this.tv!
+    // viewer's right when facing the wall is (nz, -nx); TV 0 is on the left
+    const off = (i - 1) * 1.0
+    return { x: t.x + t.nz * off, z: t.z - t.nx * off }
+  }
+
+  private nearestTv() {
+    if (!this.tv || this.tv.solved) return -1
+    let best = -1
+    let bestD = 1.7
+    for (let i = 0; i < TV_COUNT; i++) {
+      const p = this.tvWorldPos(i)
+      const d = Math.hypot(this.pos.x - p.x, this.pos.z - p.z)
+      if (d < bestD) {
+        bestD = d
+        best = i
+      }
+    }
+    return best
+  }
+
+  private buildTvMeshes() {
+    for (const child of [...this.tvGroup.children]) {
+      this.tvGroup.remove(child)
+      child.traverse((o) => {
+        const m = o as THREE.Mesh
+        m.geometry?.dispose()
+        const mats = ([] as THREE.Material[]).concat((m.material as THREE.Material | THREE.Material[]) ?? [])
+        mats.forEach((mat) => {
+          ;(mat as THREE.MeshBasicMaterial).map?.dispose()
+          mat.dispose()
+        })
+      })
+    }
+    this.tvScreens = []
+    this.tvLight = null
+    const t = this.tv
+    if (!t) return
+    const pic = this.canvas(384, 96)
+    drawBroadcast(pic.ctx, 384, 96)
+    this.tvPicture = pic.c
+
+    const row = new THREE.Group()
+    row.position.set(t.x, 0, t.z)
+    row.rotation.y = Math.atan2(t.nx, t.nz)
+    const bench = new THREE.Mesh(
+      new THREE.BoxGeometry(3.3, 0.4, 0.6),
+      new THREE.MeshStandardMaterial({ color: 0x4a3a26, roughness: 0.9 }),
+    )
+    bench.position.y = 0.2
+    row.add(bench)
+    const plastic = new THREE.MeshStandardMaterial({ color: 0x26241f, roughness: 0.6 })
+    for (let i = 0; i < TV_COUNT; i++) {
+      // local +x is the viewer's right, so screen 0 (left third of the picture) sits at -x
+      const x = (i - 1) * 1.0
+      const body = new THREE.Mesh(new THREE.BoxGeometry(0.66, 0.52, 0.54), plastic)
+      body.position.set(x, 0.66, 0)
+      body.rotation.y = (i - 1) * -0.06
+      row.add(body)
+      const sc = this.canvas(128, 96)
+      const tex = new THREE.CanvasTexture(sc.c)
+      tex.colorSpace = THREE.SRGBColorSpace
+      const screen = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.5, 0.375),
+        new THREE.MeshBasicMaterial({ map: tex, color: new THREE.Color(1.5, 1.5, 1.6), toneMapped: false }),
+      )
+      screen.position.set(0, 0, 0.272)
+      body.add(screen)
+      this.tvScreens.push({ ctx: sc.ctx, tex, osd: 0 })
+    }
+    // a scrawl on the wall above them
+    const note = this.canvas(1024, 128)
+    note.ctx.font = '900 64px "Arial Black", Impact, sans-serif'
+    note.ctx.textAlign = "center"
+    note.ctx.textBaseline = "middle"
+    // squeeze to fit whatever font the browser picked
+    const tw = note.ctx.measureText("WHAT ARE THEY SHOWING?").width
+    note.ctx.setTransform(Math.min(1, 980 / tw), 0, 0, 1, 512 * (1 - Math.min(1, 980 / tw)), 0)
+    for (let k = 0; k < 3; k++) {
+      note.ctx.fillStyle = "rgba(40,26,16,0.35)"
+      note.ctx.fillText("WHAT ARE THEY SHOWING?", 512 + (Math.random() - 0.5) * 3, 64 + (Math.random() - 0.5) * 3)
+    }
+    const noteTex = new THREE.CanvasTexture(note.c)
+    noteTex.colorSpace = THREE.SRGBColorSpace
+    const noteMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(3.2, 0.4),
+      new THREE.MeshStandardMaterial({
+        map: noteTex,
+        transparent: true,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+      }),
+    )
+    noteMesh.position.set(0, 1.85, -0.43)
+    row.add(noteMesh)
+    this.tvLight = new THREE.PointLight(0x9fb4ff, 3, 7, 1.8)
+    this.tvLight.position.set(0, 1, 1)
+    row.add(this.tvLight)
+    this.tvGroup.add(row)
+  }
+
+  private tuneTv(i: number) {
+    const t = this.tv
+    if (!t || t.solved) return
+    t.channels[i] = (t.channels[i] + 1) % CHANNELS
+    this.tvScreens[i].osd = 1.6
+    this.audio.keyBeep()
+    this.audio.flickerPop()
+    if (t.channels.every((c, k) => c === this.tvTargets[k])) this.solveTv()
+  }
+
+  private solveTv() {
+    const t = this.tv!
+    t.solved = true
+    this.batteryBonus = true
+    this.battery = 1
+    // the picture finishes itself — with a message
+    if (this.tvPicture) {
+      const ctx = this.tvPicture.getContext("2d")!
+      ctx.fillStyle = "rgba(0,0,0,0.45)"
+      ctx.fillRect(0, 36, 384, 26)
+      ctx.fillStyle = "#ff3a2a"
+      ctx.font = "bold 20px monospace"
+      ctx.textAlign = "center"
+      ctx.fillText("IT IS BEHIND YOU", 192, 56)
+      ctx.textAlign = "left"
+    }
+    this.audio.testTone()
+    this.glitchTarget = Math.max(this.glitchTarget, 0.5)
+    this.callbacks.onEvent?.("the broadcast · a spare battery pack falls out")
+    this.tvScareTimer = 5
+    this.emitSave()
+  }
+
+  private updateTv(dt: number) {
+    const tv = this.tv
+    let tvStatic = 0
+    if (tv) {
+      const d = Math.hypot(this.pos.x - tv.x, this.pos.z - tv.z)
+      tvStatic = tv.solved ? 0 : Math.pow(THREE.MathUtils.clamp(1 - d / 12, 0, 1), 2) * 0.5
+      if (this.tvLight) this.tvLight.intensity = (2 + Math.random() * 2.5) * (1 - this.darkness * 0.7)
+      // redraw screens ~15 fps, and only when close enough to matter
+      this.tvDrawTimer -= dt
+      if (this.tvDrawTimer <= 0 && d < 30) {
+        this.tvDrawTimer = 1 / 15
+        this.drawTvScreens(1 / 15)
+      }
+      const i = this.nearestTv()
+      if (i >= 0 && !this.prompt) this.prompt = `change channel · CH ${String(tv.channels[i]).padStart(2, "0")}`
+    }
+    if (!this.tape) this.tapeStaticLevel = 0
+    // static bed: the nearer of the tape and the TVs (bosses drive it themselves)
+    if (!this.boss && !this.pendingBoss) this.audio.setStatic(Math.max(this.tapeStaticLevel, tvStatic))
+
+    // after the broadcast: it was telling the truth
+    if (this.tvScareTimer > 0) {
+      this.tvScareTimer -= dt
+      if (this.tvScareTimer <= 0 && this.level === 0 && this.phase === "explore" && !this.boss) {
+        this.spawnEntityBehind()
+      }
+    }
+  }
+
+  private drawTvScreens(elapsed: number) {
+    const tv = this.tv
+    if (!tv || !this.tvPicture) return
+    for (let i = 0; i < TV_COUNT; i++) {
+      const s = this.tvScreens[i]
+      const ctx = s.ctx
+      const off = Math.abs(tv.channels[i] - this.tvTargets[i])
+      const dist = Math.min(off, CHANNELS - off)
+      const clear = tv.solved || dist === 0
+      if (!clear) {
+        const img = ctx.createImageData(128, 96)
+        for (let p = 0; p < img.data.length; p += 4) {
+          const v = Math.random() * 255
+          img.data[p] = img.data[p + 1] = img.data[p + 2] = v
+          img.data[p + 3] = 255
+        }
+        ctx.putImageData(img, 0, 0)
+      }
+      // one channel off: a ghost of the picture through the snow
+      if (clear || dist === 1) {
+        ctx.globalAlpha = clear ? 1 : 0.5
+        ctx.drawImage(this.tvPicture, i * 128, 0, 128, 96, 0, 0, 128, 96)
+        ctx.globalAlpha = 1
+      }
+      if (clear) {
+        // a little life in it: rolling bar + sparse noise
+        const bar = ((performance.now() / 20) % 120) - 12
+        ctx.fillStyle = "rgba(255,255,255,0.06)"
+        ctx.fillRect(0, bar, 128, 10)
+        for (let k = 0; k < 40; k++) {
+          ctx.fillStyle = `rgba(255,255,255,${Math.random() * 0.3})`
+          ctx.fillRect(Math.random() * 128, Math.random() * 96, 2, 1)
+        }
+      }
+      if (s.osd > 0) {
+        s.osd -= elapsed
+        ctx.fillStyle = "#3dff6a"
+        ctx.font = "bold 16px monospace"
+        ctx.fillText(`CH ${String(tv.channels[i]).padStart(2, "0")}`, 8, 20)
+      }
+      s.tex.needsUpdate = true
+    }
+  }
+
   // ---------- events ----------
   private updateEvents(dt: number) {
     this.eventTimer -= dt
@@ -2161,6 +2435,17 @@ export class BackroomsEngine {
         this.distortionTarget = Math.max(this.distortionTarget, 0.6)
       } else if (r < 0.82) {
         this.audio.metallic()
+      } else if (r < 0.87 && !this.boss) {
+        // someone falls into step with you
+        this.followTimer = 14 + this.rng() * 10
+      } else if (r < 0.91) {
+        // music from a room that isn't there
+        this.audio.muzak(this.rng() * 1.6 - 0.8)
+      } else if (r < 0.94) {
+        // the tape skips: minutes go missing (or come back twice)
+        this.clockOffset -= 240 + this.rng() * 900
+        this.glitchTarget = 1
+        this.audio.rewind()
       }
     }
 
@@ -2228,7 +2513,7 @@ export class BackroomsEngine {
 
     // flashlight battery
     if (this.flashlightOn) {
-      this.battery = Math.max(0, this.battery - (dt / 75) * this.diff.batteryDrain)
+      this.battery = Math.max(0, this.battery - (dt / 75) * this.diff.batteryDrain * (this.batteryBonus ? 0.5 : 1))
       if (this.battery <= 0) {
         this.flashlightOn = false
         this.audio.flickerPop()
@@ -2249,10 +2534,15 @@ export class BackroomsEngine {
       if (this.stepTimer <= 0) {
         this.stepTimer = sprintHeld ? 0.32 : 0.52
         this.audio.footstep(this.crouching ? 0.4 : 1)
+        if (this.followTimer > 0) setTimeout(() => this.audio.followStep(), 220 + this.rng() * 90)
       }
     } else {
       this.bobPhase += dt * 1.5
     }
+    // ...and when you stop, it takes one more step before it stops too
+    if (this.wasMoving && !moving && this.followTimer > 0) setTimeout(() => this.audio.followStep(), 520)
+    this.wasMoving = moving
+    this.followTimer = this.boss ? 0 : Math.max(0, this.followTimer - dt)
     const bobY = moving ? Math.sin(this.bobPhase * 2) * 0.045 : Math.sin(this.bobPhase) * 0.012
     const bobX = moving ? Math.cos(this.bobPhase) * 0.03 : 0
 
@@ -2351,6 +2641,7 @@ export class BackroomsEngine {
       difficulty: this.difficulty,
       puzzle: this.puzzle ? structuredClone(this.puzzle) : null,
       level: this.level,
+      tv: this.tv ? structuredClone(this.tv) : null,
       time: this.playTime,
       distance: this.totalDistance,
     }
@@ -2369,6 +2660,7 @@ export class BackroomsEngine {
     this.totalDistance = d.distance
     this.collected = new Set(d.pickups)
     this.puzzle = d.puzzle ? structuredClone(d.puzzle) : null
+    this.tv = d.tv ? structuredClone(d.tv) : null
     if (d.exit) this.spawnExit(d.exit)
     if (this.level === 1) {
       this.phase = d.phase === "final" ? "final" : "explore"
@@ -2445,11 +2737,24 @@ export class BackroomsEngine {
       hint: this.boss instanceof Grin && this.safeZoneAt(this.pos) ? "it's waiting outside the light" : this.hint,
       code: this.level === 0 ? knownDigits(this.code, this.tapes, !!pz?.restored) : [],
       levelName: this.levelDef.name,
+      clock: this.clockText(),
       collectible: this.levelDef.collectible.plural,
       fuses: pz ? { have: this.fusesHave(), total: FUSES_NEEDED, restored: pz.restored } : null,
       prompt: this.prompt,
       keypad: this.keypad.open ? { entry: this.keypad.entry, status: this.keypad.status } : null,
     })
+  }
+
+  /** Camcorder timestamp: starts at 3:14 AM and runs with the tape — mostly. */
+  private clockText() {
+    const day = 24 * 3600
+    const secs = ((((3 * 3600 + 14 * 60 + this.playTime + this.clockOffset) % day) + day) % day) | 0
+    const h = Math.floor(secs / 3600)
+    const m = Math.floor((secs % 3600) / 60)
+    const sec = secs % 60
+    const h12 = h % 12 === 0 ? 12 : h % 12
+    const pad = (n: number) => String(n).padStart(2, "0")
+    return `DEC.17 1996  ${h12}:${pad(m)}:${pad(sec)} ${h < 12 ? "AM" : "PM"}`
   }
 
   private objectiveText() {
@@ -2482,6 +2787,7 @@ export class BackroomsEngine {
       this.updateObjective(dt, t)
       this.updatePickups(t)
       this.updatePuzzle(dt, t)
+      this.updateTv(dt)
       this.updateEvents(dt)
       this.autosaveTimer -= dt
       if (this.autosaveTimer <= 0) this.emitSave()
@@ -2668,6 +2974,8 @@ export class BackroomsEngine {
     this.boss?.dispose()
     this.boss = null
     this.removeTape()
+    this.tv = null
+    this.buildTvMeshes()
     for (const chunk of this.chunks.values()) this.disposeChunk(chunk)
     this.chunks.clear()
     this.textures.forEach((t) => t.dispose())

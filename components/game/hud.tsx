@@ -181,6 +181,13 @@ export function Hud({
         </div>
       )}
 
+      {/* bottom-right: camcorder timestamp */}
+      {state?.clock && (
+        <div className="pointer-events-none absolute bottom-6 right-6 z-30 font-mono text-[11px] uppercase tracking-[0.2em] text-amber-50/70 [text-shadow:0_0_4px_rgba(0,0,0,0.9)]">
+          {state.clock}
+        </div>
+      )}
+
       {/* bottom-left: vitals */}
       <div className="pointer-events-none absolute bottom-6 left-6 z-30 flex flex-col gap-2 font-mono text-[10px] uppercase tracking-[0.25em] text-amber-100/45">
         <Bar label="vitals" value={health / 100} color={lowHealth ? "rgba(220,60,40,0.9)" : "rgba(240,225,160,0.75)"} />

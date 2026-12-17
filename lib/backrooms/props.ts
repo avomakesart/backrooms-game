@@ -20,6 +20,7 @@ export type PropKind =
   | "crates"
   | "drums"
   | "pallet"
+  | "footprints"
 
 export interface PropSpec {
   kind: PropKind
@@ -193,6 +194,8 @@ function computeCellProps(cx: number, cy: number): PropSpec[] {
       key: key("k", cx, cy),
     })
   }
+  const prints = footprintTrail(cx, cy, walls, 0)
+  if (prints) out.push(prints)
   return out
 }
 
@@ -291,7 +294,24 @@ function computeLevel1Props(cx: number, cy: number): PropSpec[] {
       key: key("k", cx, cy),
     })
   }
+  const prints = footprintTrail(cx, cy, walls, 1)
+  if (prints) out.push(prints)
   return out
+}
+
+/** Wet footprints crossing the cell and walking straight into a wall. */
+function footprintTrail(cx: number, cy: number, walls: [number, number][], variant: number): PropSpec | null {
+  if (!walls.length || hash2(cx, cy, 3101) > 0.014) return null
+  const [dx, dy] = walls[Math.floor(hash2(cx, cy, 3102) * walls.length) % walls.length]
+  return {
+    kind: "footprints",
+    x: cx * CELL + (dy ? (hash2(cx, cy, 3103) - 0.5) * 1.6 : 0),
+    z: cy * CELL + (dx ? (hash2(cx, cy, 3103) - 0.5) * 1.6 : 0),
+    rot: Math.atan2(dx, dy),
+    radius: 0,
+    variant,
+    key: key("f", cx, cy),
+  }
 }
 
 function key(prefix: string, cx: number, cy: number) {
@@ -360,6 +380,7 @@ export class PropFactory {
   private crate!: { geo: THREE.BoxGeometry; mats: THREE.Material[] }
   private drum!: { geo: THREE.CylinderGeometry; ring: THREE.TorusGeometry; mats: THREE.Material[]; ringMat: THREE.Material }
   private pallet!: { slat: THREE.BoxGeometry; block: THREE.BoxGeometry; mat: THREE.Material }
+  private print!: { geo: THREE.PlaneGeometry; mats: THREE.Material[] }
 
   constructor(private anisotropy = 4) {
     this.graffitiGeo = this.g(new THREE.PlaneGeometry(1, 1))
@@ -388,6 +409,7 @@ export class PropFactory {
     this.buildBottle()
     this.buildCones()
     this.buildWarehouse()
+    this.buildFootprints()
   }
 
   isShared(o: THREE.BufferGeometry | THREE.Material) {
@@ -418,6 +440,8 @@ export class PropFactory {
         return this.placeDrums(spec)
       case "pallet":
         return this.placePallet(spec)
+      case "footprints":
+        return this.placeFootprints(spec)
     }
   }
 
@@ -912,6 +936,63 @@ export class PropFactory {
       top.position.y = 0.13
       top.rotation.y = 0.15
       g.add(top)
+    }
+    g.position.set(spec.x, 0, spec.z)
+    g.rotation.y = spec.rot
+    return g
+  }
+
+  // ---- wet footprints ----
+  private buildFootprints() {
+    const make = (rgba: string) => {
+      const c = document.createElement("canvas")
+      c.width = 64
+      c.height = 128
+      const ctx = c.getContext("2d")!
+      ctx.fillStyle = rgba
+      // ball of the foot + toes (top), heel (bottom)
+      ctx.beginPath()
+      ctx.ellipse(34, 44, 19, 30, 0.1, 0, Math.PI * 2)
+      ctx.fill()
+      for (let i = 0; i < 5; i++) {
+        ctx.beginPath()
+        ctx.ellipse(18 + i * 8, 12 + Math.abs(i - 1) * 2.5, 4.5 - i * 0.4, 6 - i * 0.4, 0, 0, Math.PI * 2)
+        ctx.fill()
+      }
+      ctx.beginPath()
+      ctx.ellipse(30, 104, 15, 19, 0, 0, Math.PI * 2)
+      ctx.fill()
+      return this.tex(c)
+    }
+    const mat = (rgba: string) =>
+      this.m(
+        new THREE.MeshStandardMaterial({
+          map: make(rgba),
+          transparent: true,
+          depthWrite: false,
+          roughness: 0.15,
+          polygonOffset: true,
+          polygonOffsetFactor: -3,
+        }),
+      )
+    this.print = {
+      geo: this.g(new THREE.PlaneGeometry(0.15, 0.32)),
+      mats: [mat("rgba(60,45,14,0.6)"), mat("rgba(8,8,8,0.55)")],
+    }
+  }
+
+  private placeFootprints(spec: PropSpec) {
+    const g = new THREE.Group()
+    const mat = this.print.mats[spec.variant % this.print.mats.length]
+    const steps = 8
+    for (let k = 0; k < steps; k++) {
+      const m = new THREE.Mesh(this.print.geo, mat)
+      const left = k % 2 === 0
+      // toe toward local +z (the wall); the last print is right at the wall face
+      m.rotation.set(-Math.PI / 2, 0, Math.PI + (hash2(k, spec.variant, 77) - 0.5) * 0.2)
+      m.scale.x = left ? -1 : 1
+      m.position.set(left ? -0.11 : 0.11, 0.006, -1.8 + (k / (steps - 1)) * 3.58)
+      g.add(m)
     }
     g.position.set(spec.x, 0, spec.z)
     g.rotation.y = spec.rot

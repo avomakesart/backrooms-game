@@ -769,6 +769,132 @@ export class AudioEngine {
     o.stop(now + 0.26)
   }
 
+  /** Broadcast test tone: a flat 1 kHz beep that cuts off too abruptly. */
+  testTone() {
+    if (!this.ctx) return
+    const ctx = this.ctx
+    const now = ctx.currentTime
+    const g = ctx.createGain()
+    g.gain.setValueAtTime(0, now)
+    g.gain.linearRampToValueAtTime(0.05, now + 0.02)
+    g.gain.setValueAtTime(0.05, now + 2.2)
+    g.gain.linearRampToValueAtTime(0, now + 2.21)
+    g.connect(this.master!)
+    const o = ctx.createOscillator()
+    o.type = "sine"
+    o.frequency.value = 1000
+    o.connect(g)
+    o.start(now)
+    o.stop(now + 2.3)
+  }
+
+  /** A footstep that isn't yours: softer, further, a beat behind. */
+  followStep() {
+    if (!this.ctx) return
+    const ctx = this.ctx
+    const now = ctx.currentTime
+    const g = ctx.createGain()
+    g.gain.setValueAtTime(0, now)
+    g.gain.linearRampToValueAtTime(0.045, now + 0.006)
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.2)
+    const pan = ctx.createStereoPanner()
+    pan.pan.value = (Math.random() - 0.5) * 0.6
+    g.connect(pan)
+    pan.connect(this.master!)
+    pan.connect(this.reverbSend!)
+    const src = this.noiseSource(false)
+    const f = ctx.createBiquadFilter()
+    f.type = "lowpass"
+    f.frequency.value = 260
+    src.connect(f)
+    f.connect(g)
+    src.start(now)
+    src.stop(now + 0.22)
+  }
+
+  /** Lo-fi elevator music drifting from somewhere, warped like an old tape, ending in a tape-stop. */
+  muzak(pan = 0) {
+    if (!this.ctx || !this.master || !this.reverbSend) return
+    const ctx = this.ctx
+    const now = ctx.currentTime
+    const dur = 22
+    const out = ctx.createGain()
+    out.gain.setValueAtTime(0, now)
+    out.gain.linearRampToValueAtTime(0.032, now + 4)
+    out.gain.setValueAtTime(0.032, now + dur - 2)
+    out.gain.linearRampToValueAtTime(0, now + dur)
+    const lp = ctx.createBiquadFilter()
+    lp.type = "lowpass"
+    lp.frequency.value = 1100
+    const p = ctx.createStereoPanner()
+    p.pan.value = Math.max(-1, Math.min(1, pan))
+    out.connect(lp)
+    lp.connect(p)
+    p.connect(this.master)
+    p.connect(this.reverbSend)
+    // shared wow/flutter on every voice
+    const wow = ctx.createOscillator()
+    wow.frequency.value = 0.5
+    const wowG = ctx.createGain()
+    wowG.gain.value = 22
+    wow.connect(wowG)
+    // Fmaj7 – Em7 – Dm7 – Cmaj7, a bossa-ish loop
+    const chords = [
+      [174.6, 220, 261.6, 329.6],
+      [164.8, 196, 246.9, 293.7],
+      [146.8, 174.6, 220, 261.6],
+      [130.8, 164.8, 196, 246.9],
+    ]
+    const bar = 2.4
+    const end = now + dur
+    for (let t = now, k = 0; t < end - 0.5; t += bar, k++) {
+      const chord = chords[k % chords.length]
+      chord.forEach((f, n) => {
+        const o = ctx.createOscillator()
+        o.type = n === 0 ? "triangle" : "sine"
+        o.frequency.value = n === 0 ? f / 2 : f
+        wowG.connect(o.detune)
+        const g = ctx.createGain()
+        g.gain.setValueAtTime(0, t)
+        g.gain.linearRampToValueAtTime(n === 0 ? 0.5 : 0.22, t + 0.05)
+        g.gain.exponentialRampToValueAtTime(0.01, t + bar * 0.95)
+        // the tape slows to a stop at the very end
+        if (t + bar > end - 2) {
+          o.frequency.setValueAtTime(n === 0 ? f / 2 : f, Math.max(t, end - 2))
+          o.frequency.exponentialRampToValueAtTime((n === 0 ? f / 2 : f) * 0.4, end)
+        }
+        o.connect(g)
+        g.connect(out)
+        o.start(t)
+        o.stop(Math.min(end, t + bar))
+      })
+    }
+    wow.start(now)
+    wow.stop(end)
+  }
+
+  /** Short rewind squeal for a time skip. */
+  rewind() {
+    if (!this.ctx) return
+    const ctx = this.ctx
+    const now = ctx.currentTime
+    const o = ctx.createOscillator()
+    o.type = "sawtooth"
+    o.frequency.setValueAtTime(2400, now)
+    o.frequency.exponentialRampToValueAtTime(400, now + 0.6)
+    const f = ctx.createBiquadFilter()
+    f.type = "bandpass"
+    f.frequency.value = 1500
+    const g = ctx.createGain()
+    g.gain.setValueAtTime(0.025, now)
+    g.gain.linearRampToValueAtTime(0, now + 0.62)
+    o.connect(f)
+    f.connect(g)
+    g.connect(this.master!)
+    o.start(now)
+    o.stop(now + 0.65)
+  }
+
   /** Two quick gulps — drinking almond water. */
   drink() {
     if (!this.ctx) return
