@@ -1,14 +1,18 @@
 "use client"
 
 import { useEffect, useState } from "react"
+import type { SaveData } from "@/lib/backrooms/save"
+import { formatTime } from "./format"
 
 interface TitleScreenProps {
+  savedRun: SaveData | null
+  onContinue: () => void
   onStart: () => void
   onSettings: () => void
   onQuit: () => void
 }
 
-export function TitleScreen({ onStart, onSettings, onQuit }: TitleScreenProps) {
+export function TitleScreen({ savedRun, onContinue, onStart, onSettings, onQuit }: TitleScreenProps) {
   const [time, setTime] = useState("")
 
   useEffect(() => {
@@ -51,7 +55,15 @@ export function TitleScreen({ onStart, onSettings, onQuit }: TitleScreenProps) {
         </p>
 
         <div className="mt-12 flex flex-col items-center gap-1">
-          <MenuButton label="Start Game" onClick={onStart} />
+          {savedRun && (
+            <>
+              <MenuButton label="Continue" onClick={onContinue} />
+              <p className="-mt-1 mb-2 text-[10px] uppercase tracking-[0.3em] text-amber-100/30">
+                tape {savedRun.tapes}/3 · {formatTime(savedRun.time)} recorded
+              </p>
+            </>
+          )}
+          <MenuButton label={savedRun ? "New Game" : "Start Game"} onClick={onStart} />
           <MenuButton label="Settings" onClick={onSettings} />
           <MenuButton label="Quit" onClick={onQuit} />
         </div>

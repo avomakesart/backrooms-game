@@ -1,8 +1,9 @@
 "use client"
 
-import { useState, useCallback } from "react"
+import { useState, useCallback, useEffect } from "react"
 import dynamic from "next/dynamic"
 import type { EngineSettings, RunStats } from "@/lib/backrooms/engine"
+import { saveStore, type SaveData } from "@/lib/backrooms/save"
 import { TitleScreen } from "@/components/game/title-screen"
 import { SettingsScreen } from "@/components/game/settings-screen"
 import { EndingScreen } from "@/components/game/ending-screen"
@@ -30,20 +31,43 @@ export default function Page() {
   const [stats, setStats] = useState<RunStats | null>(null)
   // bump to force a fresh GameCanvas (new run) on retry
   const [runId, setRunId] = useState(0)
+  const [initialSave, setInitialSave] = useState<SaveData | null>(null)
+  // read storage after mount so server and client render the same markup
+  const [savedRun, setSavedRun] = useState<SaveData | null>(null)
+
+  const refreshSave = useCallback(() => setSavedRun(saveStore.load()), [])
+  useEffect(() => {
+    refreshSave()
+  }, [refreshSave])
 
   const quitToTitle = useCallback(() => {
     setSettingsOpen(false)
+    refreshSave()
     setScreen("title")
-  }, [])
-  const startRun = useCallback(() => {
+  }, [refreshSave])
+
+  const launch = useCallback((save: SaveData | null) => {
+    setInitialSave(save)
     setRunId((n) => n + 1)
     setScreen("game")
   }, [])
+  const newGame = useCallback(() => {
+    saveStore.clear()
+    launch(null)
+  }, [launch])
+  // continue / rewind: resume from the last autosave or checkpoint
+  const continueRun = useCallback(() => launch(saveStore.load()), [launch])
 
   return (
     <main className="h-dvh w-screen overflow-hidden bg-black">
       {screen === "title" && (
-        <TitleScreen onStart={startRun} onSettings={() => setSettingsOpen(true)} onQuit={quitToTitle} />
+        <TitleScreen
+          savedRun={savedRun}
+          onContinue={continueRun}
+          onStart={newGame}
+          onSettings={() => setSettingsOpen(true)}
+          onQuit={quitToTitle}
+        />
       )}
 
       {/* the game stays mounted while settings are open so the run isn't lost */}
@@ -51,7 +75,10 @@ export default function Page() {
         <GameCanvas
           key={runId}
           settings={settings}
+          initialSave={initialSave}
           onExit={(s) => {
+            // the run is over — nothing left to continue
+            saveStore.clear()
             setStats(s)
             setScreen("ending")
           }}
@@ -71,7 +98,7 @@ export default function Page() {
       )}
 
       {screen === "ending" && <EndingScreen stats={stats} onDone={quitToTitle} />}
-      {screen === "death" && <DeathScreen stats={stats} onRetry={startRun} onQuit={quitToTitle} />}
+      {screen === "death" && <DeathScreen stats={stats} onRetry={continueRun} onQuit={quitToTitle} />}
     </main>
   )
 }

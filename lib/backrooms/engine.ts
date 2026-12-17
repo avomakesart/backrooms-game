@@ -7,8 +7,9 @@ import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js"
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js"
 import { VHSShader } from "./vhs"
 import { AudioEngine } from "./audio"
-import { CELL, WALL_HEIGHT, getCell, isWall, worldToCell, cellToWorld, type Theme } from "./maze"
-import { hash2, makeRng } from "./rng"
+import { CELL, WALL_HEIGHT, getCell, isWall, worldToCell, cellToWorld, clearMazeCache, type Theme } from "./maze"
+import { hash2, makeRng, setWorldSeed } from "./rng"
+import { SAVE_VERSION, type SaveData } from "./save"
 import { lineOfSight, pickReachableCell } from "./nav"
 import { Boss, Grin, Howler, StretchedMan, type BossContext, type BossHud } from "./bosses"
 
@@ -50,7 +51,11 @@ export interface EngineCallbacks {
   onEvent?: (label: string) => void
   onDamage?: (amount: number) => void
   onBossIntro?: (name: string, subtitle: string) => void
+  /** fired on autosave, checkpoints (tape pickup, boss defeated) and pause */
+  onSave?: (data: SaveData) => void
 }
+
+const AUTOSAVE_INTERVAL = 15
 
 const CHUNK = 6 // cells per chunk side
 const TAPES_TOTAL = 3
@@ -192,8 +197,20 @@ export class BackroomsEngine {
   private projScreenMatrix = new THREE.Matrix4()
 
   private bossCtx: BossContext
+  private seed: number
+  private autosaveTimer = AUTOSAVE_INTERVAL
 
-  constructor(container: HTMLElement, settings: EngineSettings, callbacks: EngineCallbacks) {
+  constructor(
+    container: HTMLElement,
+    settings: EngineSettings,
+    callbacks: EngineCallbacks,
+    save: SaveData | null = null,
+  ) {
+    // the maze is a pure function of the seed, so it must be set before anything is built
+    this.seed = save ? save.seed : (Math.random() * 2 ** 31) | 0
+    setWorldSeed(this.seed)
+    clearMazeCache()
+
     this.container = container
     this.settings = settings
     this.callbacks = callbacks
@@ -218,6 +235,7 @@ export class BackroomsEngine {
     this.handleResize()
 
     this.bossCtx = this.makeBossContext()
+    if (save) this.restore(save)
 
     window.addEventListener("resize", this.handleResize)
   }
@@ -925,11 +943,20 @@ export class BackroomsEngine {
   }
 
   // ---------- tapes / bosses / exit ----------
-  private spawnTape() {
-    const origin = worldToCell(this.pos.x, this.pos.z)
-    const c = pickReachableCell(origin, 7, 11, this.rng)
-    if (!c) return
-    const { x, z } = cellToWorld(c.cx, c.cy)
+  private spawnTape(at?: { x: number; z: number }) {
+    let x: number
+    let z: number
+    if (at) {
+      x = at.x
+      z = at.z
+    } else {
+      const origin = worldToCell(this.pos.x, this.pos.z)
+      const c = pickReachableCell(origin, 7, 11, this.rng)
+      if (!c) return
+      const w = cellToWorld(c.cx, c.cy)
+      x = w.x + (this.rng() - 0.5) * 1.5
+      z = w.z + (this.rng() - 0.5) * 1.5
+    }
     const g = new THREE.Group()
     // cassette
     const shell = new THREE.Mesh(
@@ -952,7 +979,7 @@ export class BackroomsEngine {
     const glow = new THREE.PointLight(0xff3020, 3, 5, 2)
     glow.position.y = 0.4
     g.add(glow)
-    g.position.set(x + (this.rng() - 0.5) * 1.5, 0, z + (this.rng() - 0.5) * 1.5)
+    g.position.set(x, 0, z)
     g.rotation.y = this.rng() * Math.PI * 2
     this.tape = g
     this.tapePos.copy(g.position)
@@ -978,13 +1005,17 @@ export class BackroomsEngine {
     this.audio.setStatic(0)
     this.glitchTarget = 1
     this.callbacks.onEvent?.(`tape ${this.tapes}/${TAPES_TOTAL}`)
+    if (this.tapes >= TAPES_TOTAL) this.spawnExit()
+    this.queueBoss(this.bossForTapes(this.tapes))
+    // checkpoint: reloading puts you right before this encounter
+    this.emitSave()
+  }
+
+  private bossForTapes(n: number): () => Boss {
     const ctx = this.bossCtx
-    if (this.tapes === 1) this.queueBoss(() => new Howler(ctx))
-    else if (this.tapes === 2) this.queueBoss(() => new Grin(ctx))
-    else {
-      this.spawnExit()
-      this.queueBoss(() => new StretchedMan(ctx))
-    }
+    if (n === 1) return () => new Howler(ctx)
+    if (n === 2) return () => new Grin(ctx)
+    return () => new StretchedMan(ctx)
   }
 
   private queueBoss(make: () => Boss) {
@@ -1029,6 +1060,7 @@ export class BackroomsEngine {
         this.tapeSpawnDelay = 4
         this.callbacks.onChaseChange?.(false)
         this.callbacks.onEvent?.("it's quiet again")
+        this.emitSave()
       }
       this.setChase(this.boss ? 0.65 : 0)
     }
@@ -1054,11 +1086,16 @@ export class BackroomsEngine {
     }
   }
 
-  private spawnExit() {
-    const origin = worldToCell(this.pos.x, this.pos.z)
-    const c = pickReachableCell(origin, 9, 13, this.rng) ?? pickReachableCell(origin, 3, 9, this.rng)
-    if (!c) return
-    const spot = new THREE.Vector3(cellToWorld(c.cx, c.cy).x, 0, cellToWorld(c.cx, c.cy).z)
+  private spawnExit(at?: { x: number; z: number }) {
+    let spot: THREE.Vector3
+    if (at) {
+      spot = new THREE.Vector3(at.x, 0, at.z)
+    } else {
+      const origin = worldToCell(this.pos.x, this.pos.z)
+      const c = pickReachableCell(origin, 9, 13, this.rng) ?? pickReachableCell(origin, 3, 9, this.rng)
+      if (!c) return
+      spot = new THREE.Vector3(cellToWorld(c.cx, c.cy).x, 0, cellToWorld(c.cx, c.cy).z)
+    }
     const g = new THREE.Group()
     const frameMat = new THREE.MeshStandardMaterial({ color: 0x3a3428, roughness: 0.8 })
     for (const [w, h, x, y] of [
@@ -1276,6 +1313,57 @@ export class BackroomsEngine {
   }
   private tmpColor = new THREE.Color()
 
+  // ---------- save / load ----------
+  snapshot(): SaveData {
+    return {
+      version: SAVE_VERSION,
+      savedAt: Date.now(),
+      seed: this.seed,
+      player: { x: this.pos.x, z: this.pos.z, yaw: this.yaw, pitch: this.pitch },
+      health: this.health,
+      battery: this.battery,
+      tapes: this.tapes,
+      phase: this.phase,
+      tape: this.tape ? { x: this.tapePos.x, z: this.tapePos.z } : null,
+      exit: this.exitMesh ? { x: this.exitPos.x, z: this.exitPos.z } : null,
+      time: this.playTime,
+      distance: this.totalDistance,
+    }
+  }
+
+  private restore(d: SaveData) {
+    this.pos.set(d.player.x, 1.6, d.player.z)
+    this.feet.set(d.player.x, 0, d.player.z)
+    this.yaw = d.player.yaw
+    this.pitch = d.player.pitch
+    // never drop the player back into a fight nearly dead
+    this.health = d.phase === "explore" ? d.health : Math.max(d.health, 60)
+    this.battery = d.battery
+    this.tapes = d.tapes
+    this.playTime = d.time
+    this.totalDistance = d.distance
+    if (d.exit) this.spawnExit(d.exit)
+    if (d.phase === "explore") {
+      if (d.tape) this.spawnTape(d.tape)
+    } else {
+      // boss state isn't serialized — the encounter restarts from its intro
+      if (d.phase === "final" && !this.exitMesh) this.spawnExit()
+      this.queueBoss(this.bossForTapes(this.tapes))
+      this.bossDelay = 3.5
+    }
+  }
+
+  private emitSave() {
+    if (this.dead || this.exitFound) return
+    this.autosaveTimer = AUTOSAVE_INTERVAL
+    this.callbacks.onSave?.(this.snapshot())
+  }
+
+  /** for pause / tab hide / unload */
+  saveNow() {
+    this.emitSave()
+  }
+
   private pushHud(dt: number) {
     this.hudTimer -= dt
     if (this.hudTimer > 0) return
@@ -1320,6 +1408,8 @@ export class BackroomsEngine {
       this.updateEntity(dt)
       this.updateObjective(dt, t)
       this.updateEvents(dt)
+      this.autosaveTimer -= dt
+      if (this.autosaveTimer <= 0) this.emitSave()
     }
     this.updateLights(dt, t)
     this.pushHud(dt)
@@ -1374,8 +1464,10 @@ export class BackroomsEngine {
 
   setPaused(p: boolean) {
     this.paused = p
-    if (p) this.audio.suspend()
-    else {
+    if (p) {
+      this.audio.suspend()
+      if (this.running) this.emitSave()
+    } else {
       this.audio.resume()
       // don't let the pause time leak into the next frame
       this.clock.getDelta()

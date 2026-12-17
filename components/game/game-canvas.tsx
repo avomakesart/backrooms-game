@@ -2,19 +2,22 @@
 
 import { useEffect, useRef, useState, useCallback } from "react"
 import { BackroomsEngine, type EngineSettings, type HudState, type RunStats } from "@/lib/backrooms/engine"
+import { saveStore, type SaveData } from "@/lib/backrooms/save"
 import { Hud } from "./hud"
 import { TouchControls } from "./touch-controls"
 import { PauseOverlay } from "./pause-overlay"
 
 interface GameCanvasProps {
   settings: EngineSettings
+  /** resume from this save; null starts a fresh run */
+  initialSave: SaveData | null
   onExit: (stats: RunStats) => void
   onDeath: (stats: RunStats) => void
   onQuit: () => void
   onOpenSettings: () => void
 }
 
-export function GameCanvas({ settings, onExit, onDeath, onQuit, onOpenSettings }: GameCanvasProps) {
+export function GameCanvas({ settings, initialSave, onExit, onDeath, onQuit, onOpenSettings }: GameCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const engineRef = useRef<BackroomsEngine | null>(null)
   const [locked, setLocked] = useState(false)
@@ -37,30 +40,36 @@ export function GameCanvas({ settings, onExit, onDeath, onQuit, onOpenSettings }
     const touch = typeof window !== "undefined" && ("ontouchstart" in window || navigator.maxTouchPoints > 0)
     setIsTouch(touch)
 
-    const engine = new BackroomsEngine(containerRef.current, settings, {
-      onHud: (s) => setHud(s),
-      onExit: (stats) => cbRef.current.onExit(stats),
-      onDeath: (stats) => {
-        if (document.pointerLockElement) document.exitPointerLock()
-        cbRef.current.onDeath(stats)
+    const engine = new BackroomsEngine(
+      containerRef.current,
+      settings,
+      {
+        onSave: (data) => saveStore.save(data),
+        onHud: (s) => setHud(s),
+        onExit: (stats) => cbRef.current.onExit(stats),
+        onDeath: (stats) => {
+          if (document.pointerLockElement) document.exitPointerLock()
+          cbRef.current.onDeath(stats)
+        },
+        onChaseChange: (a) => setChasing(a),
+        onDamage: () => {
+          setHurtFlash(1)
+          if (hurtTimerRef.current) clearTimeout(hurtTimerRef.current)
+          hurtTimerRef.current = setTimeout(() => setHurtFlash(0), 120)
+        },
+        onBossIntro: (name, subtitle) => {
+          setBossIntro({ name, subtitle })
+          if (introTimerRef.current) clearTimeout(introTimerRef.current)
+          introTimerRef.current = setTimeout(() => setBossIntro(null), 3400)
+        },
+        onEvent: (label) => {
+          setEventText(label)
+          if (eventTimerRef.current) clearTimeout(eventTimerRef.current)
+          eventTimerRef.current = setTimeout(() => setEventText(null), 2600)
+        },
       },
-      onChaseChange: (a) => setChasing(a),
-      onDamage: () => {
-        setHurtFlash(1)
-        if (hurtTimerRef.current) clearTimeout(hurtTimerRef.current)
-        hurtTimerRef.current = setTimeout(() => setHurtFlash(0), 120)
-      },
-      onBossIntro: (name, subtitle) => {
-        setBossIntro({ name, subtitle })
-        if (introTimerRef.current) clearTimeout(introTimerRef.current)
-        introTimerRef.current = setTimeout(() => setBossIntro(null), 3400)
-      },
-      onEvent: (label) => {
-        setEventText(label)
-        if (eventTimerRef.current) clearTimeout(eventTimerRef.current)
-        eventTimerRef.current = setTimeout(() => setEventText(null), 2600)
-      },
-    })
+      initialSave,
+    )
     engineRef.current = engine
     if (process.env.NODE_ENV === "development") {
       ;(window as unknown as { __engine?: BackroomsEngine }).__engine = engine
@@ -72,6 +81,14 @@ export function GameCanvas({ settings, onExit, onDeath, onQuit, onOpenSettings }
     window.addEventListener("keydown", onKeyDown)
     window.addEventListener("keyup", onKeyUp)
 
+    // persist when the tab is hidden or closed (mobile browsers rarely fire unload)
+    const onHide = () => {
+      if (document.visibilityState === "hidden") engine.saveNow()
+    }
+    const onUnload = () => engine.saveNow()
+    document.addEventListener("visibilitychange", onHide)
+    window.addEventListener("pagehide", onUnload)
+
     if (touch) {
       engine.setPaused(false)
       setLocked(true)
@@ -82,6 +99,8 @@ export function GameCanvas({ settings, onExit, onDeath, onQuit, onOpenSettings }
     return () => {
       window.removeEventListener("keydown", onKeyDown)
       window.removeEventListener("keyup", onKeyUp)
+      document.removeEventListener("visibilitychange", onHide)
+      window.removeEventListener("pagehide", onUnload)
       for (const r of [eventTimerRef, introTimerRef, hurtTimerRef]) if (r.current) clearTimeout(r.current)
       engine.dispose()
       engineRef.current = null
@@ -147,9 +166,7 @@ export function GameCanvas({ settings, onExit, onDeath, onQuit, onOpenSettings }
         />
       )}
 
-      {!isTouch && !locked && (
-        <PauseOverlay onResume={requestLock} onSettings={onOpenSettings} onQuit={onQuit} />
-      )}
+      {!isTouch && !locked && <PauseOverlay onResume={requestLock} onSettings={onOpenSettings} onQuit={onQuit} />}
     </div>
   )
 }
