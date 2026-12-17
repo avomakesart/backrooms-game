@@ -65,8 +65,8 @@ export function TitleScreen({ savedRun, onContinue, onStart, onSettings, onQuit 
             <>
               <MenuButton label="Continue" onClick={onContinue} />
               <p className="-mt-1 mb-2 text-[10px] uppercase tracking-[0.3em] text-amber-100/30">
-                {DIFFICULTIES[savedRun.difficulty].label} · tape {savedRun.tapes}/3 · {formatTime(savedRun.time)}{" "}
-                recorded
+                {DIFFICULTIES[savedRun.difficulty].label} · level {savedRun.level} ·{" "}
+                {savedRun.level === 1 ? "keycard" : "tape"} {savedRun.tapes}/3 · {formatTime(savedRun.time)} recorded
               </p>
             </>
           )}

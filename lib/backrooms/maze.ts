@@ -11,6 +11,47 @@ export interface CellInfo {
   dark: boolean // darker section (some lights dead)
   theme: Theme
   special: boolean // part of a rare special sector
+  /** what a wall cell looks like: plain wall / concrete column / shelving rack (Level 1) */
+  kind?: "wall" | "rack"
+}
+
+// ---------------------------------------------------------------------------
+// Levels. Each level is a different pure function of (seed, cell).
+// ---------------------------------------------------------------------------
+
+export type LevelId = 0 | 1
+let LEVEL: LevelId = 0
+
+export function setLevel(level: LevelId) {
+  if (level !== LEVEL) cellCache.clear()
+  LEVEL = level
+}
+
+export function getLevel(): LevelId {
+  return LEVEL
+}
+
+const mod = (a: number, n: number) => ((a % n) + n) % n
+
+/**
+ * Level 1 — a concrete warehouse: a regular grid of massive columns, long
+ * shelving aisles in some districts, and sparse partition walls elsewhere.
+ */
+function level1Cell(cx: number, cy: number): CellInfo {
+  const district = fbm(cx * 0.035, cy * 0.035, 1111)
+  let wall = false
+  let kind: CellInfo["kind"] = "wall"
+  if (mod(cx, 3) === 0 && mod(cy, 3) === 0) {
+    wall = true // column
+  } else if (district > 0.52 && mod(cy, 4) === 2 && mod(cx, 7) !== 0) {
+    wall = true // shelving row, with a cross-aisle every 7 cells
+    kind = "rack"
+  } else {
+    const d = 0.02 + fbm(cx * 0.05, cy * 0.05, 2222) * 0.12
+    wall = hash2(cx, cy, 3) < d
+  }
+  const dark = fbm(cx * 0.06, cy * 0.06, 4444) > 0.62
+  return { wall, dark, theme: "office", special: false, kind }
 }
 
 // Sectors are coarse regions used to occasionally drop a themed "special" room.
@@ -58,6 +99,13 @@ export function getCell(cx: number, cy: number): CellInfo {
   const key = cx + "," + cy
   const cached = cellCache.get(key)
   if (cached) return cached
+
+  if (LEVEL === 1) {
+    const info = level1Cell(cx, cy)
+    if (cellCache.size > 20000) cellCache.clear()
+    cellCache.set(key, info)
+    return info
+  }
 
   const { sx, sy } = sectorOf(cx, cy)
   const sector = getSector(sx, sy)

@@ -36,7 +36,7 @@ export function EndingScreen({ stats, onDone }: EndingScreenProps) {
       )}
       {step >= 2 && stats && (
         <p className="mt-8 text-xs uppercase tracking-[0.3em] text-amber-100/40">
-          {formatTime(stats.time)} recorded · {Math.round(stats.distance)} m walked · 3/3 tapes
+          {formatTime(stats.time)} recorded · {Math.round(stats.distance)} m walked · escaped level {stats.level}
         </p>
       )}
     </div>

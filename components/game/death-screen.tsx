@@ -28,7 +28,8 @@ export function DeathScreen({ stats, onRetry, onQuit }: DeathScreenProps) {
           </h1>
           {stats && (
             <p className="text-xs uppercase tracking-[0.3em] text-amber-100/40">
-              {formatTime(stats.time)} recorded · {Math.round(stats.distance)} m · tapes {stats.tapes}/3
+              level {stats.level} · {formatTime(stats.time)} recorded · {Math.round(stats.distance)} m ·{" "}
+              {stats.level === 1 ? "keycards" : "tapes"} {stats.tapes}/3
             </p>
           )}
           <div className="mt-6 flex flex-col gap-3">

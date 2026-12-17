@@ -5,6 +5,9 @@ import dynamic from "next/dynamic"
 import type { EngineSettings, RunStats } from "@/lib/backrooms/engine"
 import { saveStore, type SaveData } from "@/lib/backrooms/save"
 import type { Difficulty } from "@/lib/backrooms/difficulty"
+import type { LevelId } from "@/lib/backrooms/maze"
+import { LAST_LEVEL } from "@/lib/backrooms/levels"
+import { LevelTransition } from "@/components/game/level-transition"
 import { TitleScreen } from "@/components/game/title-screen"
 import { SettingsScreen } from "@/components/game/settings-screen"
 import { EndingScreen } from "@/components/game/ending-screen"
@@ -16,7 +19,7 @@ const GameCanvas = dynamic(() => import("@/components/game/game-canvas").then((m
   ssr: false,
 })
 
-type Screen = "title" | "game" | "ending" | "death"
+type Screen = "title" | "game" | "transition" | "ending" | "death"
 
 const DEFAULT_SETTINGS: EngineSettings = {
   volume: 0.8,
@@ -35,6 +38,8 @@ export default function Page() {
   const [runId, setRunId] = useState(0)
   const [initialSave, setInitialSave] = useState<SaveData | null>(null)
   const [difficulty, setDifficulty] = useState<Difficulty>("normal")
+  const [level, setLevel] = useState<LevelId>(0)
+  const [carry, setCarry] = useState<{ time: number; distance: number } | null>(null)
   // read storage after mount so server and client render the same markup
   const [savedRun, setSavedRun] = useState<SaveData | null>(null)
 
@@ -60,6 +65,8 @@ export default function Page() {
     (d: Difficulty) => {
       saveStore.clear()
       setDifficulty(d)
+      setLevel(0)
+      setCarry(null)
       launch(null)
     },
     [launch],
@@ -86,11 +93,20 @@ export default function Page() {
           settings={settings}
           initialSave={initialSave}
           difficulty={difficulty}
+          level={level}
+          carry={carry}
           onExit={(s) => {
-            // the run is over — nothing left to continue
+            // this level's save is spent; the next level starts its own
             saveStore.clear()
             setStats(s)
-            setScreen("ending")
+            if (s.level < LAST_LEVEL) {
+              setLevel((s.level + 1) as LevelId)
+              setDifficulty(s.difficulty)
+              setCarry({ time: s.time, distance: s.distance })
+              setScreen("transition")
+            } else {
+              setScreen("ending")
+            }
           }}
           onDeath={(s) => {
             setStats(s)
@@ -107,6 +123,7 @@ export default function Page() {
         </div>
       )}
 
+      {screen === "transition" && <LevelTransition level={level} onEnter={() => launch(null)} />}
       {screen === "ending" && <EndingScreen stats={stats} onDone={quitToTitle} />}
       {screen === "death" && <DeathScreen stats={stats} onRetry={continueRun} onQuit={quitToTitle} />}
     </main>

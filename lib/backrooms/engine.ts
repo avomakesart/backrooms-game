@@ -7,7 +7,19 @@ import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js"
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js"
 import { VHSShader } from "./vhs"
 import { AudioEngine } from "./audio"
-import { CELL, WALL_HEIGHT, getCell, isWall, worldToCell, cellToWorld, clearMazeCache, type Theme } from "./maze"
+import {
+  CELL,
+  WALL_HEIGHT,
+  getCell,
+  isWall,
+  worldToCell,
+  cellToWorld,
+  clearMazeCache,
+  setLevel,
+  type LevelId,
+  type Theme,
+} from "./maze"
+import { LEVELS, type LevelDef } from "./levels"
 import { hash2, makeRng, setWorldSeed } from "./rng"
 import { SAVE_VERSION, type SaveData } from "./save"
 import { PropFactory, clearPropCache, getCellProps } from "./props"
@@ -23,7 +35,7 @@ import {
   type PuzzleState,
 } from "./puzzle"
 import { lineOfSight, pickReachableCell } from "./nav"
-import { Boss, Grin, Howler, StretchedMan, type BossContext, type BossHud } from "./bosses"
+import { Boss, Grin, Howler, Mimic, StretchedMan, type BossContext, type BossHud } from "./bosses"
 
 export type Quality = "low" | "medium" | "high"
 
@@ -39,6 +51,8 @@ export interface RunStats {
   time: number
   distance: number
   tapes: number
+  level: LevelId
+  difficulty: Difficulty
 }
 
 export interface HudState {
@@ -59,6 +73,8 @@ export interface HudState {
   /** context action near an interactable (E on desktop, USE button on touch) */
   prompt: string | null
   keypad: { entry: string; status: KeypadStatus } | null
+  levelName: string
+  collectible: string
 }
 
 export type KeypadStatus = "idle" | "wrong" | "ok"
@@ -171,6 +187,10 @@ export class BackroomsEngine {
   private textures: THREE.Texture[] = []
   private fogColor = new THREE.Color(THEME_COLORS.office.fog)
   private fogTarget = new THREE.Color(THEME_COLORS.office.fog)
+  private level: LevelId = 0
+  private levelDef: LevelDef = LEVELS[0]
+  /** Level 1 shelving racks use their own look */
+  private rackMat: THREE.MeshStandardMaterial | null = null
 
   // dust
   private dust!: THREE.Points
@@ -238,6 +258,15 @@ export class BackroomsEngine {
   private exitLight: THREE.PointLight | null = null
   private keypadLed: THREE.MeshBasicMaterial | null = null
   private doorOpen = 0
+  /** Level 1 exit */
+  private elevator: {
+    state: "idle" | "called" | "open"
+    timer: number
+    doors: [THREE.Object3D, THREE.Object3D]
+    button: THREE.MeshBasicMaterial
+    display: { ctx: CanvasRenderingContext2D; tex: THREE.CanvasTexture }
+    shown: string
+  } | null = null
   /** how long the player has hidden in the refuge during the Grin; too long and it kills the breaker */
   private refugeTime = 0
   private refugeDown = 0
@@ -254,12 +283,25 @@ export class BackroomsEngine {
     callbacks: EngineCallbacks,
     save: SaveData | null = null,
     difficulty: Difficulty = "normal",
+    level: LevelId = 0,
+    /** time/distance carried over from the previous level */
+    carry: { time: number; distance: number } | null = null,
   ) {
+    this.level = save ? save.level : level
+    this.levelDef = LEVELS[this.level]
+    setLevel(this.level)
+    this.fogColor.setHex(this.levelDef.colors.fog)
+    this.fogTarget.setHex(this.levelDef.colors.fog)
+    if (carry) {
+      this.playTime = carry.time
+      this.totalDistance = carry.distance
+    }
     this.difficulty = save ? save.difficulty : difficulty
     this.diff = DIFFICULTIES[this.difficulty]
     // the maze is a pure function of the seed, so it must be set before anything is built
     this.seed = save ? save.seed : (Math.random() * 2 ** 31) | 0
     this.code = makeCode(this.seed)
+    this.objective = this.levelDef.objective
     setWorldSeed(this.seed)
     clearMazeCache()
     clearPropCache()
@@ -272,7 +314,7 @@ export class BackroomsEngine {
     this.renderer.setClearColor(0x000000)
     this.renderer.outputColorSpace = THREE.SRGBColorSpace
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
-    this.renderer.toneMappingExposure = 1.05
+    this.renderer.toneMappingExposure = this.levelDef.exposure
     container.appendChild(this.renderer.domElement)
 
     this.scene = new THREE.Scene()
@@ -291,7 +333,7 @@ export class BackroomsEngine {
     this.bossCtx = this.makeBossContext()
     if (save) this.restore(save)
     // new runs (and saves from before puzzles existed) get a fresh fuse box near the player
-    if (!this.puzzle) this.puzzle = this.layoutPuzzleNear(8, 12)
+    if (!this.puzzle && this.level === 0) this.puzzle = this.layoutPuzzleNear(8, 12)
     this.scene.add(this.puzzleGroup)
     this.buildPuzzleMeshes()
 
@@ -346,6 +388,7 @@ export class BackroomsEngine {
   }
 
   private buildMaterials() {
+    if (this.level === 1) return this.buildWarehouseMaterials()
     // --- wallpaper: the classic mono-yellow with thin stripes + faint motif ---
     // One texture spans a full 4m x 3m wall face, so keep a 4:3 canvas.
     const W = 512
@@ -521,8 +564,178 @@ export class BackroomsEngine {
     this.panelGeo = new THREE.BoxGeometry(1.25, 0.04, 2.5)
   }
 
+  /** Level 1: board-formed concrete, steel shelving, sealed concrete floor, strip lights. */
+  private buildWarehouseMaterials() {
+    const W = 512
+    const H = 384
+    // --- concrete wall with a hazard band at the foot ---
+    const wall = this.canvas(W, H)
+    {
+      const ctx = wall.ctx
+      ctx.fillStyle = "#8b8a84"
+      ctx.fillRect(0, 0, W, H)
+      for (let i = 0; i < 30; i++) {
+        const x = Math.random() * W
+        const y = Math.random() * H
+        const r = 20 + Math.random() * 70
+        const g = ctx.createRadialGradient(x, y, 0, x, y, r)
+        const dark = Math.random() > 0.4
+        g.addColorStop(0, dark ? "rgba(40,40,36,0.12)" : "rgba(255,255,250,0.06)")
+        g.addColorStop(1, "rgba(0,0,0,0)")
+        ctx.fillStyle = g
+        ctx.fillRect(x - r, y - r, r * 2, r * 2)
+      }
+      // formwork seams + tie holes
+      ctx.fillStyle = "rgba(30,30,28,0.25)"
+      ctx.fillRect(0, H / 3, W, 2)
+      ctx.fillRect(0, (2 * H) / 3, W, 2)
+      ctx.fillRect(W / 2, 0, 2, H)
+      for (let x = W / 8; x < W; x += W / 4)
+        for (let y = H / 6; y < H; y += H / 3) {
+          ctx.fillStyle = "rgba(20,20,18,0.55)"
+          ctx.beginPath()
+          ctx.arc(x, y, 4, 0, Math.PI * 2)
+          ctx.fill()
+        }
+      // rust/water streaks from above
+      for (let i = 0; i < 6; i++) {
+        const x = Math.random() * W
+        const len = 80 + Math.random() * 200
+        const g = ctx.createLinearGradient(0, 0, 0, len)
+        g.addColorStop(0, "rgba(70,50,30,0.35)")
+        g.addColorStop(1, "rgba(70,50,30,0)")
+        ctx.fillStyle = g
+        ctx.fillRect(x, 0, 3 + Math.random() * 10, len)
+      }
+      // yellow/black hazard band
+      const band = 26
+      ctx.save()
+      ctx.beginPath()
+      ctx.rect(0, H - band, W, band)
+      ctx.clip()
+      ctx.fillStyle = "#c9a227"
+      ctx.fillRect(0, H - band, W, band)
+      ctx.fillStyle = "#1a1a18"
+      for (let x = -band; x < W + band; x += 32) {
+        ctx.beginPath()
+        ctx.moveTo(x, H)
+        ctx.lineTo(x + 16, H)
+        ctx.lineTo(x + 16 + band, H - band)
+        ctx.lineTo(x + band, H - band)
+        ctx.fill()
+      }
+      ctx.restore()
+      ctx.fillStyle = "rgba(0,0,0,0.3)"
+      ctx.fillRect(0, H - band - 2, W, 2)
+      this.noisePixels(ctx, W, H, 22)
+    }
+    // --- steel shelving rack, stocked unevenly ---
+    const rack = this.canvas(W, H)
+    {
+      const ctx = rack.ctx
+      ctx.fillStyle = "#151412"
+      ctx.fillRect(0, 0, W, H)
+      const shelves = [H - 18, H * 0.68, H * 0.38, H * 0.1]
+      for (let i = 0; i < shelves.length - 1; i++) {
+        const floorY = shelves[i]
+        const ceilY = shelves[i + 1] + 14
+        let x = 26
+        while (x < W - 40) {
+          const w = 50 + Math.random() * 90
+          if (Math.random() < 0.22) {
+            x += w // gap
+            continue
+          }
+          const h = Math.min(floorY - ceilY - 6, 40 + Math.random() * 70)
+          const tone = 110 + Math.random() * 50
+          ctx.fillStyle = `rgb(${tone},${tone * 0.78},${tone * 0.5})`
+          ctx.fillRect(x, floorY - h, Math.min(w, W - 30 - x), h)
+          ctx.fillStyle = "rgba(220,200,150,0.35)"
+          ctx.fillRect(x + w * 0.45, floorY - h, 8, h)
+          ctx.fillStyle = "rgba(0,0,0,0.25)"
+          ctx.fillRect(x, floorY - h, 3, h)
+          x += w + 4
+        }
+      }
+      // orange beams + uprights
+      ctx.fillStyle = "#c2561e"
+      for (const y of shelves) ctx.fillRect(0, y - 4, W, 12)
+      for (const x of [0, W / 2 - 9, W - 18]) ctx.fillRect(x, 0, 18, H)
+      ctx.fillStyle = "rgba(0,0,0,0.35)"
+      for (const y of shelves) ctx.fillRect(0, y + 8, W, 3)
+      // upright punch holes
+      ctx.fillStyle = "#3a1a08"
+      for (const x of [0, W / 2 - 9, W - 18]) for (let y = 6; y < H; y += 14) ctx.fillRect(x + 7, y, 4, 6)
+      this.noisePixels(ctx, W, H, 14)
+    }
+    // --- sealed concrete floor: joints at the cell edge, oil stains ---
+    const S = 512
+    const floor = this.canvas(S, S)
+    {
+      const ctx = floor.ctx
+      ctx.fillStyle = "#6a6a66"
+      ctx.fillRect(0, 0, S, S)
+      for (let i = 0; i < 40; i++) {
+        const x = Math.random() * S
+        const y = Math.random() * S
+        const r = 30 + Math.random() * 80
+        const g = ctx.createRadialGradient(x, y, 0, x, y, r)
+        g.addColorStop(0, Math.random() > 0.5 ? "rgba(20,20,18,0.12)" : "rgba(255,255,255,0.05)")
+        g.addColorStop(1, "rgba(0,0,0,0)")
+        ctx.fillStyle = g
+        ctx.fillRect(x - r, y - r, r * 2, r * 2)
+      }
+      this.stain(ctx, Math.random() * S, Math.random() * S, 40, "15,12,8", 0.12)
+      ctx.fillStyle = "rgba(10,10,10,0.5)"
+      ctx.fillRect(0, 0, S, 3)
+      ctx.fillRect(0, 0, 3, S)
+      this.noisePixels(ctx, S, S, 18)
+    }
+    // --- ceiling: corrugated deck with a beam ---
+    const ceil = this.canvas(S, S)
+    {
+      const ctx = ceil.ctx
+      ctx.fillStyle = "#3b3d3f"
+      ctx.fillRect(0, 0, S, S)
+      for (let x = 0; x < S; x += 32) {
+        ctx.fillStyle = "rgba(255,255,255,0.05)"
+        ctx.fillRect(x, 0, 14, S)
+        ctx.fillStyle = "rgba(0,0,0,0.2)"
+        ctx.fillRect(x + 14, 0, 4, S)
+      }
+      ctx.fillStyle = "#26282a"
+      ctx.fillRect(0, S / 2 - 18, S, 36)
+      this.noisePixels(ctx, S, S, 12)
+    }
+    // --- strip light ---
+    const strip = this.canvas(32, 256)
+    {
+      const ctx = strip.ctx
+      ctx.fillStyle = "#f4f8ff"
+      ctx.fillRect(0, 0, 32, 256)
+      ctx.fillStyle = "#555a60"
+      ctx.fillRect(0, 0, 32, 10)
+      ctx.fillRect(0, 246, 32, 10)
+    }
+
+    const wallTex = this.toTexture(wall.c)
+    const rackTex = this.toTexture(rack.c)
+    const floorTex = this.toTexture(floor.c, CHUNK, CHUNK)
+    const ceilTex = this.toTexture(ceil.c, CHUNK, CHUNK)
+    this.wallMat = new THREE.MeshStandardMaterial({ map: wallTex, bumpMap: wallTex, bumpScale: 1.2, roughness: 0.9 })
+    this.rackMat = new THREE.MeshStandardMaterial({ map: rackTex, bumpMap: rackTex, bumpScale: 1.5, roughness: 0.7 })
+    // a little sheen so the strip lights smear across the floor like it's damp
+    this.floorMat = new THREE.MeshStandardMaterial({ map: floorTex, roughness: 0.45, metalness: 0.05 })
+    this.ceilMat = new THREE.MeshStandardMaterial({ map: ceilTex, roughness: 0.8, metalness: 0.3 })
+    this.panelMat = new THREE.MeshBasicMaterial({ map: this.toTexture(strip.c), color: 0xffffff, toneMapped: false })
+    this.panelMat.color.setScalar(PANEL_HDR)
+    this.wallGeo = new THREE.BoxGeometry(CELL, WALL_HEIGHT, CELL)
+    this.panelGeo = new THREE.BoxGeometry(0.22, 0.05, 3.4)
+  }
+
   private buildLights() {
-    this.ambient = new THREE.HemisphereLight(0xfff1c8, 0x6e5f2a, 1.15)
+    const hemi = this.levelDef.hemi
+    this.ambient = new THREE.HemisphereLight(hemi.sky, hemi.ground, hemi.intensity)
     this.scene.add(this.ambient)
 
     this.flashlight = new THREE.SpotLight(0xfff6e0, 0, 30, Math.PI / 7.5, 0.45, 1.6)
@@ -532,7 +745,8 @@ export class BackroomsEngine {
     this.camera.add(this.flashlight.target)
 
     for (let i = 0; i < 8; i++) {
-      const p = new THREE.PointLight(0xfff2c8, 0, 13, 1.6)
+      const fx = this.levelDef.fixture
+      const p = new THREE.PointLight(fx.color, 0, fx.range, 1.6)
       this.scene.add(p)
       this.dynLights.push(p)
     }
@@ -605,6 +819,11 @@ export class BackroomsEngine {
   }
 
   // ---------- chunk world ----------
+  /** "office" means "this level's normal look"; special rooms keep their own palette */
+  private themeColors(theme: Theme) {
+    return theme === "office" ? this.levelDef.colors : THEME_COLORS[theme]
+  }
+
   private chunkKey(cx: number, cy: number) {
     return cx + "|" + cy
   }
@@ -618,7 +837,7 @@ export class BackroomsEngine {
 
     const midCell = getCell(startX + (CHUNK >> 1), startY + (CHUNK >> 1))
     const theme = midCell.special ? midCell.theme : "office"
-    const colors = THEME_COLORS[theme]
+    const colors = this.themeColors(theme)
 
     const floorGeo = new THREE.PlaneGeometry(CHUNK * CELL, CHUNK * CELL)
     const floorMat = this.floorMat.clone()
@@ -637,6 +856,7 @@ export class BackroomsEngine {
 
     const wallMatrices: THREE.Matrix4[] = []
     const wallColors: THREE.Color[] = []
+    const rackMatrices: THREE.Matrix4[] = []
     const panels: { m: THREE.Matrix4; c: THREE.Color; fixture: Fixture | null }[] = []
     const m = new THREE.Matrix4()
     const wallBaseColor = new THREE.Color(colors.wall)
@@ -648,16 +868,20 @@ export class BackroomsEngine {
         const cy = startY + ly
         const cell = getCell(cx, cy)
         const { x, z } = cellToWorld(cx, cy)
-        if (isWall(cx, cy)) {
+        if (isWall(cx, cy) && cell.kind === "rack" && this.rackMat) {
+          m.makeTranslation(x, WALL_HEIGHT / 2, z)
+          rackMatrices.push(m.clone())
+        } else if (isWall(cx, cy)) {
           m.makeTranslation(x, WALL_HEIGHT / 2, z)
           wallMatrices.push(m.clone())
           const tint = 0.86 + hash2(cx, cy, 700) * 0.2
           wallColors.push(wallBaseColor.clone().multiplyScalar(tint))
-        } else if ((cx + cy) % 2 === 0 || cell.special) {
+        } else if (this.levelDef.hasLight(cx, cy) || cell.special) {
           // a light panel over most open cells (checkerboard keeps it from feeling tiled)
           const dead =
             (cell.dark && hash2(cx, cy, 404) > 0.35) || hash2(cx, cy, 405) > 0.93 || this.inBlackout(x, z)
-          const rot = hash2(cx, cy, 77) > 0.5 ? Math.PI / 2 : 0
+          // Level 1 strips all run the same way, like a real warehouse
+          const rot = this.level === 1 ? 0 : hash2(cx, cy, 77) > 0.5 ? Math.PI / 2 : 0
           m.makeRotationY(rot).setPosition(x, WALL_HEIGHT - 0.02, z)
           const c = dead ? new THREE.Color(0x1a1810) : lightColor.clone()
           let fixture: Fixture | null = null
@@ -668,6 +892,12 @@ export class BackroomsEngine {
           panels.push({ m: m.clone(), c, fixture })
         }
       }
+    }
+
+    if (rackMatrices.length && this.rackMat) {
+      const inst = new THREE.InstancedMesh(this.wallGeo, this.rackMat, rackMatrices.length)
+      rackMatrices.forEach((mm, i) => inst.setMatrixAt(i, mm))
+      group.add(inst)
     }
 
     if (wallMatrices.length) {
@@ -813,7 +1043,7 @@ export class BackroomsEngine {
       )
         mesh.geometry.dispose()
       const mat = (mesh as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined
-      const shared = [this.wallMat, this.floorMat, this.ceilMat, this.panelMat] as THREE.Material[]
+      const shared = [this.wallMat, this.floorMat, this.ceilMat, this.panelMat, this.rackMat] as THREE.Material[]
       const keep = (mm: THREE.Material) => shared.includes(mm) || this.props.isShared(mm)
       if (Array.isArray(mat)) mat.forEach((mm) => !keep(mm) && mm.dispose())
       else if (mat && !keep(mat)) mat.dispose()
@@ -826,7 +1056,7 @@ export class BackroomsEngine {
     const r = this.radius
     // a locked exit is solid
     if (this.exitMesh && !this.exitUnlocked()) {
-      const rr = 0.75 + r
+      const rr = (this.level === 1 ? 1.25 : 0.75) + r
       if ((x - this.exitPos.x) ** 2 + (z - this.exitPos.z) ** 2 < rr * rr) return true
     }
     const minC = worldToCell(x - r, z - r)
@@ -921,6 +1151,7 @@ export class BackroomsEngine {
     let level = this.murmurEvent > 0 ? 0.45 : 0
     level = Math.max(level, this.darkness * 0.75)
     if (this.boss instanceof StretchedMan) level = Math.max(level, 0.35)
+    if (this.boss instanceof Mimic) level = Math.max(level, this.boss.listening ? 0.55 : 0.12)
     if (this.entityActive && this.entityState === "chase") level = Math.max(level, 0.3)
     this.audio.setMurmur(this.dead ? 0 : level)
   }
@@ -953,7 +1184,13 @@ export class BackroomsEngine {
   }
 
   private stats(): RunStats {
-    return { time: this.playTime, distance: this.totalDistance, tapes: this.tapes }
+    return {
+      time: this.playTime,
+      distance: this.totalDistance,
+      tapes: this.tapes,
+      level: this.level,
+      difficulty: this.difficulty,
+    }
   }
 
   // ---------- ambient lurker ----------
@@ -994,7 +1231,8 @@ export class BackroomsEngine {
   }
 
   private updateEntity(dt: number) {
-    if (this.phase !== "explore") {
+    // the watching figure belongs to Level 0
+    if (this.phase !== "explore" || this.level !== 0) {
       if (this.entityActive) this.despawnEntity()
       return
     }
@@ -1103,6 +1341,15 @@ export class BackroomsEngine {
       z = w.z + (this.rng() - 0.5) * 1.5
     }
     const g = new THREE.Group()
+    if (this.level === 1) {
+      this.buildKeycardTerminal(g)
+      g.position.set(x, 0, z)
+      g.rotation.y = Math.atan2(this.pos.x - x, this.pos.z - z)
+      this.tape = g
+      this.tapePos.copy(g.position)
+      this.scene.add(g)
+      return
+    }
     // an old CRT left on the floor, playing static — visible from far down a corridor
     const tv = new THREE.Mesh(
       new THREE.BoxGeometry(0.62, 0.5, 0.52),
@@ -1157,6 +1404,41 @@ export class BackroomsEngine {
     this.scene.add(g)
   }
 
+  /** Level 1 collectible: a security terminal with a keycard in its slot, screen glowing green. */
+  private buildKeycardTerminal(g: THREE.Group) {
+    const metal = new THREE.MeshStandardMaterial({ color: 0x4a4d50, roughness: 0.5, metalness: 0.7 })
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.0, 0.12), metal)
+    post.position.y = 0.5
+    g.add(post)
+    const head = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.28, 0.14), metal)
+    head.position.y = 1.12
+    head.rotation.x = -0.25
+    g.add(head)
+    this.tapeLed = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.1, 2.4, 0.6), toneMapped: false })
+    const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.26, 0.15), this.tapeLed)
+    screen.position.set(0, 1.135, 0.075)
+    screen.rotation.x = -0.25
+    g.add(screen)
+    const card = new THREE.Mesh(
+      new THREE.BoxGeometry(0.085, 0.054, 0.004),
+      new THREE.MeshStandardMaterial({ color: 0xe8ecef, roughness: 0.4 }),
+    )
+    card.position.set(0.1, 1.3, 0.02)
+    card.rotation.set(-0.25, 0, 0.1)
+    g.add(card)
+    const stripe = new THREE.Mesh(
+      new THREE.BoxGeometry(0.086, 0.012, 0.005),
+      new THREE.MeshStandardMaterial({ color: 0x1f4fa8 }),
+    )
+    stripe.position.copy(card.position)
+    stripe.position.y += 0.012
+    stripe.rotation.copy(card.rotation)
+    g.add(stripe)
+    const glow = new THREE.PointLight(0x30ff80, 2.5, 6, 1.8)
+    glow.position.set(0, 1.2, 0.5)
+    g.add(glow)
+  }
+
   private removeTape() {
     if (!this.tape) return
     this.scene.remove(this.tape)
@@ -1180,6 +1462,18 @@ export class BackroomsEngine {
     this.audio.tapePickup()
     this.audio.setStatic(0)
     this.glitchTarget = 1
+    if (this.level === 1) {
+      this.callbacks.onEvent?.(`keycard ${this.tapes}/${TAPES_TOTAL}`)
+      if (this.tapes >= TAPES_TOTAL) {
+        this.phase = "final"
+        this.spawnExit()
+      }
+      // the Mimic wakes with the first card and stays; every card after makes it worse
+      if (this.boss instanceof Mimic) this.boss.escalate()
+      else if (!this.pendingBoss) this.queueBoss(this.bossForTapes(this.tapes))
+      this.emitSave()
+      return
+    }
     this.callbacks.onEvent?.(`tape ${this.tapes}/${TAPES_TOTAL} · the label reads ${this.codeString()}`)
     if (this.tapes >= TAPES_TOTAL) {
       this.spawnExit()
@@ -1196,13 +1490,16 @@ export class BackroomsEngine {
 
   private bossForTapes(n: number): () => Boss {
     const ctx = this.bossCtx
+    if (this.level === 1) return () => new Mimic(ctx, n)
     if (n === 1) return () => new Howler(ctx)
     if (n === 2) return () => new Grin(ctx)
     return () => new StretchedMan(ctx)
   }
 
   private queueBoss(make: () => Boss) {
-    this.phase = this.tapes >= TAPES_TOTAL ? "final" : "boss"
+    // on Level 1 the hunter roams while you keep collecting, so the phase stays "explore"
+    if (this.level === 0) this.phase = this.tapes >= TAPES_TOTAL ? "final" : "boss"
+    else if (this.tapes >= TAPES_TOTAL) this.phase = "final"
     this.pendingBoss = make
     this.bossDelay = 2.2
     this.objective = "something heard that"
@@ -1220,7 +1517,7 @@ export class BackroomsEngine {
         this.callbacks.onBossIntro?.(this.boss.name, this.boss.subtitle)
         this.audio.stinger()
         this.glitchTarget = 1
-        this.objective = this.phase === "final" ? "escape" : "survive"
+        this.objective = this.level === 1 ? this.levelDef.objective : this.phase === "final" ? "escape" : "survive"
         this.hint = this.boss.hint
         this.callbacks.onChaseChange?.(true)
       }
@@ -1236,7 +1533,7 @@ export class BackroomsEngine {
         this.boss.dispose()
         this.boss = null
         this.phase = "explore"
-        this.objective = "find the tapes"
+        this.objective = this.levelDef.objective
         this.hint = null
         this.bossDarkness = 0
         this.health = Math.min(100, this.health + 35)
@@ -1245,7 +1542,8 @@ export class BackroomsEngine {
         this.callbacks.onEvent?.("it's quiet again")
         this.emitSave()
       }
-      this.setChase(this.boss ? 0.65 : 0)
+      const b = this.boss
+      this.setChase(!b ? 0 : b instanceof Mimic ? (b.hud().tone === "hp" ? 0.8 : 0.25) : 0.65)
     }
 
     if (this.phase === "explore") {
@@ -1255,26 +1553,29 @@ export class BackroomsEngine {
       } else {
         // blink the record LED, and let static grow as you close in
         const d = Math.hypot(this.tapePos.x - this.pos.x, this.tapePos.z - this.pos.z)
-        this.tapeLed?.color.setScalar(0).setRGB(Math.sin(t * 6) > 0 ? 3 : 0.3, 0.05, 0.05)
+        const on = Math.sin(t * 6) > 0
+        if (this.level === 1) this.tapeLed?.color.setRGB(0.1, on ? 2.4 : 0.6, on ? 0.6 : 0.15)
+        else this.tapeLed?.color.setScalar(0).setRGB(on ? 3 : 0.3, 0.05, 0.05)
         // wandered too far: the signal jumps somewhere closer
         if (d > 75) {
           this.removeTape()
           this.spawnTape()
           this.callbacks.onEvent?.("the signal moved")
         }
-        this.audio.setStatic(Math.pow(THREE.MathUtils.clamp(1 - d / 30, 0, 1), 2) * 0.7)
+        if (this.level === 0) this.audio.setStatic(Math.pow(THREE.MathUtils.clamp(1 - d / 30, 0, 1), 2) * 0.7)
         if (d < 1.3) this.collectTape()
       }
     }
 
     if (this.exitMesh) {
-      const sign = this.exitMesh.userData.sign as THREE.MeshBasicMaterial
-      sign.color.setRGB(0.25, Math.sin(t * 3) > -0.6 ? 2.2 : 0.4, 0.8)
+      const sign = this.exitMesh.userData.sign as THREE.MeshBasicMaterial | undefined
+      sign?.color.setRGB(0.25, Math.sin(t * 3) > -0.6 ? 2.2 : 0.4, 0.8)
       this.checkExit()
     }
   }
 
   private spawnExit(at?: { x: number; z: number }) {
+    if (this.level === 1) return this.spawnElevator(at)
     let spot: THREE.Vector3
     if (at) {
       spot = new THREE.Vector3(at.x, 0, at.z)
@@ -1340,11 +1641,149 @@ export class BackroomsEngine {
     g.add(sign)
     g.userData.sign = signMat
     g.position.copy(spot)
-    g.lookAt(this.pos.x, 0, this.pos.z)
+    g.rotation.y = Math.atan2(this.pos.x - spot.x, this.pos.z - spot.z)
     this.exitMesh = g
     this.exitPos.copy(spot)
     this.exitStartDist = Math.max(8, Math.hypot(spot.x - this.pos.x, spot.z - this.pos.z))
     this.scene.add(g)
+  }
+
+  /** Level 1 exit: a freestanding elevator shaft. Call it, then survive until it arrives. */
+  private spawnElevator(at?: { x: number; z: number }) {
+    let x: number
+    let z: number
+    if (at) {
+      x = at.x
+      z = at.z
+    } else {
+      const origin = worldToCell(this.pos.x, this.pos.z)
+      const c = pickReachableCell(origin, 9, 13, this.rng) ?? pickReachableCell(origin, 3, 9, this.rng)
+      if (!c) return
+      ;({ x, z } = cellToWorld(c.cx, c.cy))
+    }
+    const g = new THREE.Group()
+    const steel = new THREE.MeshStandardMaterial({ color: 0x8a8d90, roughness: 0.35, metalness: 0.85 })
+    const shaft = new THREE.Mesh(
+      new THREE.BoxGeometry(2.4, WALL_HEIGHT, 1.8),
+      new THREE.MeshStandardMaterial({ color: 0x55575a, roughness: 0.9 }),
+    )
+    shaft.position.set(0, WALL_HEIGHT / 2, -0.92)
+    g.add(shaft)
+    // lit cabin behind the doors
+    const cabin = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.2, 2.2),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(3.2, 3, 2.6), toneMapped: false }),
+    )
+    cabin.position.set(0, 1.1, 0.005)
+    g.add(cabin)
+    // frame
+    for (const [w, h, fx, fy] of [
+      [0.12, 2.35, -0.66, 1.17],
+      [0.12, 2.35, 0.66, 1.17],
+      [1.44, 0.14, 0, 2.3],
+    ]) {
+      const f = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.08), steel)
+      f.position.set(fx, fy, 0.04)
+      g.add(f)
+    }
+    const doors: THREE.Object3D[] = []
+    for (const side of [-1, 1]) {
+      const d = new THREE.Mesh(new THREE.BoxGeometry(0.6, 2.2, 0.04), steel)
+      d.position.set(side * 0.3, 1.1, 0.03)
+      g.add(d)
+      doors.push(d)
+    }
+    // call button
+    const plate = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.22, 0.03), steel)
+    plate.position.set(0.92, 1.2, 0.03)
+    g.add(plate)
+    const button = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.4, 0.25, 0.05), toneMapped: false })
+    const btn = new THREE.Mesh(new THREE.CircleGeometry(0.03, 12), button)
+    btn.position.set(0.92, 1.2, 0.05)
+    g.add(btn)
+    // floor indicator
+    const disp = this.canvas(128, 48)
+    const dispTex = new THREE.CanvasTexture(disp.c)
+    dispTex.colorSpace = THREE.SRGBColorSpace
+    const screen = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.42, 0.16),
+      new THREE.MeshBasicMaterial({ map: dispTex, color: new THREE.Color(1.6, 1.6, 1.6), toneMapped: false }),
+    )
+    screen.position.set(0, 2.52, 0.05)
+    g.add(screen)
+    const light = new THREE.PointLight(0xfff2d8, 0, 14, 1.6)
+    light.position.set(0, 2, 0.6)
+    g.add(light)
+    this.exitLight = light
+
+    g.position.set(x, 0, z)
+    // doors (+z) face where the player is standing
+    g.rotation.y = Math.atan2(this.pos.x - x, this.pos.z - z)
+    this.exitMesh = g
+    this.exitPos.set(x, 0, z)
+    this.exitStartDist = Math.max(8, Math.hypot(x - this.pos.x, z - this.pos.z))
+    this.elevator = {
+      state: "idle",
+      timer: 0,
+      doors: [doors[0], doors[1]],
+      button,
+      display: { ctx: disp.ctx, tex: dispTex },
+      shown: "",
+    }
+    this.drawElevatorDisplay("B9")
+    this.scene.add(g)
+  }
+
+  private drawElevatorDisplay(text: string) {
+    const e = this.elevator
+    if (!e || e.shown === text) return
+    e.shown = text
+    const ctx = e.display.ctx
+    ctx.fillStyle = "#080606"
+    ctx.fillRect(0, 0, 128, 48)
+    ctx.fillStyle = "#ff8a2a"
+    ctx.font = "bold 34px monospace"
+    ctx.textAlign = "center"
+    ctx.textBaseline = "middle"
+    ctx.fillText(text, 64, 26)
+    e.display.tex.needsUpdate = true
+  }
+
+  private callElevator() {
+    const e = this.elevator
+    if (!e || e.state !== "idle") return
+    e.state = "called"
+    // harder difficulties make you wait longer
+    e.timer = this.difficulty === "easy" ? 7 : this.difficulty === "nightmare" ? 13 : 10
+    e.button.color.setRGB(3, 1.6, 0.3)
+    this.audio.keyBeep()
+    this.audio.powerUp()
+    this.callbacks.onEvent?.("it's coming down")
+    // the whole floor heard that
+    if (this.boss instanceof Mimic) this.boss.alert()
+    this.emitSave()
+  }
+
+  private updateElevator(dt: number) {
+    const e = this.elevator
+    if (!e) return
+    if (e.state === "called") {
+      e.timer -= dt
+      const floor = Math.max(1, Math.ceil(e.timer / 1.4))
+      this.drawElevatorDisplay(`▼${floor}`)
+      if (e.timer <= 0) {
+        e.state = "open"
+        this.drawElevatorDisplay("L1")
+        this.audio.unlock()
+        this.callbacks.onEvent?.("ding")
+      }
+    }
+    // doors slide apart
+    const open = e.state === "open" ? 1 : 0
+    this.doorOpen += (open - this.doorOpen) * Math.min(1, dt * 2)
+    e.doors[0].position.x = -0.3 - this.doorOpen * 0.58
+    e.doors[1].position.x = 0.3 + this.doorOpen * 0.58
+    if (this.exitLight) this.exitLight.intensity = this.doorOpen * 14
   }
 
   private checkExit() {
@@ -1370,6 +1809,7 @@ export class BackroomsEngine {
   }
 
   private exitUnlocked() {
+    if (this.level === 1) return this.elevator?.state === "open"
     // no puzzle (couldn't be laid out) means a plain unlocked exit
     return !this.puzzle || this.puzzle.unlocked
   }
@@ -1570,6 +2010,10 @@ export class BackroomsEngine {
       }
       return
     }
+    if (this.level === 1) {
+      if (this.elevator?.state === "idle" && this.nearExit(2.8)) this.callElevator()
+      return
+    }
     if (this.exitMesh && !this.exitUnlocked() && this.nearExit(2.3)) {
       this.keypad = { open: true, entry: "", status: "idle", timer: 0 }
       this.audio.keyBeep()
@@ -1621,6 +2065,11 @@ export class BackroomsEngine {
   private updatePuzzle(dt: number, t: number) {
     const p = this.puzzle
     this.prompt = null
+    if (this.level === 1) {
+      this.updateElevator(dt)
+      if (this.elevator?.state === "idle" && this.nearExit(2.8)) this.prompt = "call elevator"
+      return
+    }
     if (!p) return
 
     // fuses
@@ -1714,6 +2163,9 @@ export class BackroomsEngine {
         this.audio.metallic()
       }
     }
+
+    // Level 1 leaks
+    if (this.level === 1 && this.rng() < dt * 0.35) this.audio.drip()
 
     this.randomSfxTimer -= dt
     if (this.randomSfxTimer <= 0) {
@@ -1840,12 +2292,12 @@ export class BackroomsEngine {
     const gf = this.globalFlicker > 0 && Math.sin(t * 40) > 0 ? 0.25 : 1
     const lightScale = (1 - this.darkness * 0.95) * gf
 
-    this.ambient.intensity = 1.15 * (1 - this.darkness * 0.93) * (0.6 + 0.4 * gf)
+    this.ambient.intensity = this.levelDef.hemi.intensity * (1 - this.darkness * 0.93) * (0.6 + 0.4 * gf)
     this.panelMat.color.setScalar(PANEL_HDR * lightScale + 0.02)
 
     // fog follows the room theme and sinks to black in darkness
     const cell = getCell(worldToCell(this.pos.x, this.pos.z).cx, worldToCell(this.pos.x, this.pos.z).cy)
-    this.fogTarget.setHex(THEME_COLORS[cell.special ? cell.theme : "office"].fog)
+    this.fogTarget.setHex(this.themeColors(cell.special ? cell.theme : "office").fog)
     this.fogColor.lerp(this.fogTarget, Math.min(1, dt * 1.5))
     const fog = this.scene.fog as THREE.FogExp2
     fog.color.copy(this.fogColor).multiplyScalar(1 - this.darkness * 0.97)
@@ -1865,7 +2317,7 @@ export class BackroomsEngine {
         light.position.copy(f.pos)
         const blink = this.flickerOf(f, t)
         if (blink < 0.5 && i < 3 && this.rng() < dt * 1.5) this.audio.flickerPop()
-        light.intensity = 9 * blink * lightScale * this.qualityLightScale
+        light.intensity = this.levelDef.fixture.intensity * blink * lightScale * this.qualityLightScale
       } else {
         light.intensity = 0
       }
@@ -1898,6 +2350,7 @@ export class BackroomsEngine {
       pickups: [...this.collected],
       difficulty: this.difficulty,
       puzzle: this.puzzle ? structuredClone(this.puzzle) : null,
+      level: this.level,
       time: this.playTime,
       distance: this.totalDistance,
     }
@@ -1917,6 +2370,16 @@ export class BackroomsEngine {
     this.collected = new Set(d.pickups)
     this.puzzle = d.puzzle ? structuredClone(d.puzzle) : null
     if (d.exit) this.spawnExit(d.exit)
+    if (this.level === 1) {
+      this.phase = d.phase === "final" ? "final" : "explore"
+      if (d.tape && this.phase === "explore") this.spawnTape(d.tape)
+      if (this.phase === "final" && !this.exitMesh) this.spawnExit()
+      if (this.tapes >= 1) {
+        this.queueBoss(this.bossForTapes(this.tapes))
+        this.bossDelay = 3.5
+      }
+      return
+    }
     if (d.phase === "explore") {
       if (d.tape) this.spawnTape(d.tape)
     } else {
@@ -1980,7 +2443,9 @@ export class BackroomsEngine {
       boss: this.boss ? this.boss.hud() : null,
       objective: this.objectiveText(),
       hint: this.boss instanceof Grin && this.safeZoneAt(this.pos) ? "it's waiting outside the light" : this.hint,
-      code: knownDigits(this.code, this.tapes, !!pz?.restored),
+      code: this.level === 0 ? knownDigits(this.code, this.tapes, !!pz?.restored) : [],
+      levelName: this.levelDef.name,
+      collectible: this.levelDef.collectible.plural,
       fuses: pz ? { have: this.fusesHave(), total: FUSES_NEEDED, restored: pz.restored } : null,
       prompt: this.prompt,
       keypad: this.keypad.open ? { entry: this.keypad.entry, status: this.keypad.status } : null,
@@ -1988,6 +2453,12 @@ export class BackroomsEngine {
   }
 
   private objectiveText() {
+    if (this.level === 1 && this.phase === "final") {
+      const e = this.elevator
+      if (!e || e.state === "idle") return "call the elevator"
+      if (e.state === "called") return `hold on · ${Math.ceil(e.timer)}s`
+      return "get in"
+    }
     if (this.phase !== "final" || this.pendingBoss) return this.objective
     const p = this.puzzle
     if (p && !p.restored) return this.fusesHave() < FUSES_NEEDED ? "find the fuses" : "restore the power"
@@ -2145,7 +2616,7 @@ export class BackroomsEngine {
     if (q === "low") {
       this.renderer.setPixelRatio(dpr * 0.6)
       this.chunkRadius = 2
-      this.scene.fog = new THREE.FogExp2(this.fogColor.getHex(), 0.06)
+      this.scene.fog = new THREE.FogExp2(this.fogColor.getHex(), 0.06 * this.levelDef.fog)
       this.qualityLightScale = 1.2
       this.activeLightCount = 4
       this.dust.visible = false
@@ -2153,7 +2624,7 @@ export class BackroomsEngine {
     } else if (q === "medium") {
       this.renderer.setPixelRatio(dpr * 0.85)
       this.chunkRadius = 3
-      this.scene.fog = new THREE.FogExp2(this.fogColor.getHex(), 0.045)
+      this.scene.fog = new THREE.FogExp2(this.fogColor.getHex(), 0.045 * this.levelDef.fog)
       this.qualityLightScale = 1
       this.activeLightCount = 6
       this.dust.visible = true
@@ -2161,7 +2632,7 @@ export class BackroomsEngine {
     } else {
       this.renderer.setPixelRatio(dpr)
       this.chunkRadius = 4
-      this.scene.fog = new THREE.FogExp2(this.fogColor.getHex(), 0.036)
+      this.scene.fog = new THREE.FogExp2(this.fogColor.getHex(), 0.036 * this.levelDef.fog)
       this.qualityLightScale = 1
       this.activeLightCount = 8
       this.dust.visible = true

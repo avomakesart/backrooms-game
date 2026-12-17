@@ -4,6 +4,8 @@
 
 import { isDifficulty, type Difficulty } from "./difficulty"
 import { isPuzzleState, type PuzzleState } from "./puzzle"
+import { isLevelId } from "./levels"
+import type { LevelId } from "./maze"
 
 export const SAVE_VERSION = 1
 
@@ -28,6 +30,7 @@ export interface SaveData {
   difficulty: Difficulty
   /** fuse box / exit code progress; null for saves from before puzzles existed */
   puzzle: PuzzleState | null
+  level: LevelId
 }
 
 export interface SaveStore {
@@ -75,6 +78,7 @@ export function parseSave(raw: unknown): SaveData | null {
     // saves from before difficulty existed were Normal
     difficulty: isDifficulty(d.difficulty) ? d.difficulty : "normal",
     puzzle: isPuzzleState(d.puzzle) ? d.puzzle : null,
+    level: isLevelId(d.level) ? d.level : 0,
     pickups: Array.isArray(d.pickups) ? d.pickups.filter((k): k is string => typeof k === "string").slice(0, 5000) : [],
   }
 }

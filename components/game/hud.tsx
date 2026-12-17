@@ -59,9 +59,10 @@ export function Hud({
         <div className="flex items-center gap-2">
           <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-600" />
           <span>REC</span>
+          {state?.levelName && <span className="ml-2 text-amber-100/40">· {state.levelName}</span>}
         </div>
         <div className="mt-3 flex items-center gap-2">
-          <span className="text-amber-100/45">tapes</span>
+          <span className="text-amber-100/45">{state?.collectible ?? "tapes"}</span>
           <span className="flex gap-1">
             {Array.from({ length: state?.tapesTotal ?? 3 }).map((_, i) => (
               <span
@@ -73,7 +74,7 @@ export function Hud({
             ))}
           </span>
         </div>
-        <div className="mt-2 flex items-center gap-2">
+        <div className={`mt-2 flex items-center gap-2 ${state && !state.code.length ? "hidden" : ""}`}>
           <span className="text-amber-100/45">code</span>
           <span className="tracking-[0.4em] text-amber-100/80">
             {(state?.code ?? [null, null, null, null]).map((d) => (d === null ? "_" : d)).join("")}

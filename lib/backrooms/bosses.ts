@@ -881,3 +881,280 @@ export class StretchedMan extends Boss {
     return { name: this.name, label: "reach the exit", value: this.exitProgress, tone: "exit" }
   }
 }
+
+// ===========================================================================
+// 4. THE MIMIC (Level 1)
+// ===========================================================================
+
+type MimicState = "roam" | "listen" | "hunt" | "recover"
+
+/**
+ * Hunts the whole level. Every few seconds it stops and asks a question in a
+ * borrowed voice — if you move while it listens (even crouched), or your
+ * flashlight is on it, it knows exactly where you are. Gets bolder with each
+ * keycard.
+ */
+export class Mimic extends Boss {
+  readonly name = "THE MIMIC"
+  readonly subtitle = "it learned to talk"
+  readonly hint = "when it asks, don't move · keep your light off it"
+
+  private escalation: number
+  private state: MimicState = "roam"
+  private stateTimer = 0
+  private listenIn = 6
+  private listenInterval = 6
+  private listenLeft = 0
+  private listenTotal = 1
+  private fakeOutUsed = false
+  private lastKnown = new THREE.Vector3()
+  private gait = 0
+  private mouth!: THREE.Mesh
+  private head!: THREE.Group
+  private body!: THREE.Group
+  private legs: THREE.Object3D[] = []
+  private arms: THREE.Object3D[] = []
+  private whisperTimer = 5
+
+  /** true while it's listening — the engine raises the murmur and the HUD warns you */
+  get listening() {
+    return this.state === "listen"
+  }
+
+  constructor(ctx: BossContext, escalation = 1) {
+    super(ctx)
+    this.escalation = Math.max(1, Math.min(3, escalation))
+    this.build()
+    this.placeNearPlayer(6, 8)
+    this.lastKnown.copy(ctx.player)
+    ctx.voice(["hello", "are_you_there"], this.pos)
+  }
+
+  private build() {
+    const skin = new THREE.MeshStandardMaterial({ color: 0xcfc6b2, roughness: 0.55 })
+    const dark = new THREE.MeshBasicMaterial({ color: 0x050403 })
+    this.body = new THREE.Group()
+    this.group.add(this.body)
+    // legs (pivot at hip)
+    for (const x of [-0.13, 0.13]) {
+      const hip = new THREE.Group()
+      hip.position.set(x, 1.0, 0)
+      const thigh = limb(0.55, 0.07, 0.05, skin)
+      hip.add(thigh)
+      const shin = limb(0.5, 0.05, 0.035, skin)
+      shin.position.y = -0.55
+      shin.rotation.x = -0.25
+      hip.add(shin)
+      this.body.add(hip)
+      this.legs.push(hip)
+    }
+    // torso hunched forward
+    const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.16, 0.6, 4, 8), skin)
+    torso.position.set(0, 1.4, 0.12)
+    torso.rotation.x = 0.55
+    torso.scale.set(1.15, 1, 0.75)
+    this.body.add(torso)
+    // ribs showing through
+    const ribMat = new THREE.MeshStandardMaterial({ color: 0xb3a890, roughness: 0.6 })
+    for (let i = 0; i < 4; i++) {
+      const r = new THREE.Mesh(new THREE.TorusGeometry(0.17, 0.012, 4, 10, Math.PI), ribMat)
+      r.position.set(0, 1.32 + i * 0.09, 0.08 + i * 0.05)
+      r.rotation.set(0.55 - Math.PI / 2, 0, 0)
+      this.body.add(r)
+    }
+    // arms hang past the knees
+    for (const x of [-0.26, 0.26]) {
+      const sh = new THREE.Group()
+      sh.position.set(x, 1.66, 0.3)
+      const up = limb(0.62, 0.045, 0.035, skin)
+      sh.add(up)
+      const fore = limb(0.66, 0.035, 0.025, skin)
+      fore.position.y = -0.62
+      fore.rotation.x = -0.2
+      sh.add(fore)
+      for (let i = 0; i < 4; i++) {
+        const f = limb(0.22, 0.008, 0.004, skin)
+        f.position.set(-0.03 + i * 0.02, -1.3, 0.03)
+        f.rotation.z = (i - 1.5) * 0.12
+        sh.add(f)
+      }
+      this.body.add(sh)
+      this.arms.push(sh)
+    }
+    // head: smooth, eyeless; the mouth is the only feature
+    this.head = new THREE.Group()
+    this.head.position.set(0, 1.84, 0.42)
+    const skull = new THREE.Mesh(new THREE.SphereGeometry(0.15, 14, 12), skin)
+    skull.scale.set(0.85, 1.2, 0.95)
+    this.head.add(skull)
+    this.mouth = new THREE.Mesh(new THREE.CircleGeometry(0.05, 14), dark)
+    this.mouth.position.set(0, -0.06, 0.142)
+    this.mouth.scale.set(0.8, 1.2, 1)
+    this.head.add(this.mouth)
+    this.body.add(this.head)
+  }
+
+  /** another keycard: it gets faster and listens more often */
+  escalate() {
+    this.escalation = Math.min(3, this.escalation + 1)
+    this.ctx.fx({ glitch: 0.6 })
+    this.ctx.voice(["come_back", "i_see_you"], this.pos)
+    this.listenIn = Math.min(this.listenIn, 3)
+  }
+
+  /** a loud noise (the elevator button): it heads straight for it and listens soon */
+  alert() {
+    this.lastKnown.copy(this.ctx.player)
+    this.listenIn = Math.min(this.listenIn, 2)
+    if (this.state === "recover") this.state = "roam"
+  }
+
+  private setState(s: MimicState) {
+    this.state = s
+    this.stateTimer = 0
+  }
+
+  private nextInterval() {
+    const ranges = [
+      [9, 13],
+      [7, 10],
+      [5, 8],
+    ][this.escalation - 1]
+    const v = ranges[0] + this.ctx.rng() * (ranges[1] - ranges[0])
+    return v * (this.ctx.diff.smart ? 0.85 : 1) * Math.max(0.8, this.ctx.diff.reaction)
+  }
+
+  update(dt: number, t: number) {
+    const ctx = this.ctx
+    this.stateTimer += dt
+    const dist = this.distToPlayer()
+    const spd = ctx.diff.monsterSpeed
+    let moveTarget: THREE.Vector3 | null = null
+    let speed = 0
+
+    switch (this.state) {
+      case "roam": {
+        moveTarget = this.lastKnown
+        speed = (2.3 + 0.35 * this.escalation) * spd
+        // it drifts toward you without knowing exactly where you are
+        if (Math.hypot(this.lastKnown.x - this.pos.x, this.lastKnown.z - this.pos.z) < 1.5) {
+          const a = ctx.rng() * Math.PI * 2
+          const r = 5 + ctx.rng() * 6
+          this.lastKnown.set(ctx.player.x + Math.cos(a) * r, 0, ctx.player.z + Math.sin(a) * r)
+        }
+        this.listenIn -= dt
+        // nightmare: up close it stops to listen almost at once
+        if (ctx.diff.smart && dist < 9) this.listenIn = Math.min(this.listenIn, 0.6)
+        if (this.listenIn <= 0) {
+          this.listenTotal = (3 + this.escalation * 0.35) * (ctx.diff.smart ? 1.2 : 1)
+          this.listenLeft = this.listenTotal
+          this.fakeOutUsed = false
+          this.setState("listen")
+          ctx.voice(["hello", "are_you_there", "help_me", "come_back"], this.pos)
+        }
+        this.whisperTimer -= dt
+        if (this.whisperTimer <= 0 && dist < 18) {
+          this.whisperTimer = 8 + ctx.rng() * 8
+          ctx.voice(["whisper"], this.pos)
+        }
+        break
+      }
+      case "listen": {
+        this.listenLeft -= dt
+        // a short grace period so the question is a warning, not a trap
+        if (this.stateTimer > 0.45 * ctx.diff.reaction) {
+          const moving = Math.hypot(ctx.velocity.x, ctx.velocity.z) > 0.35
+          const lit = ctx.inFlashlight(this.tmp.set(this.pos.x, 1.7, this.pos.z))
+          if (dist < 26 && (moving || lit)) {
+            this.lastKnown.copy(ctx.player)
+            this.setState("hunt")
+            ctx.audio.growl()
+            ctx.voice(["i_see_you"], this.pos)
+            ctx.fx({ glitch: 0.7, shake: 0.4 })
+            break
+          }
+        }
+        if (this.listenLeft <= 0) {
+          // nightmare: it goes quiet... but keeps listening a little longer
+          if (ctx.diff.smart && !this.fakeOutUsed && ctx.rng() < 0.5) {
+            this.fakeOutUsed = true
+            this.listenLeft = 1.3
+          } else {
+            this.listenInterval = this.nextInterval()
+            this.listenIn = this.listenInterval
+            this.setState("roam")
+          }
+        }
+        break
+      }
+      case "hunt": {
+        moveTarget = ctx.player
+        speed = 6 * spd * (1 + 0.05 * this.escalation)
+        ctx.fx({ distort: 0.5 })
+        const sees = lineOfSight(this.tmp.set(this.pos.x, 1.6, this.pos.z), ctx.player)
+        if (sees) this.lastKnown.copy(ctx.player)
+        if (this.stateTimer > 7 || (!sees && this.stateTimer > 3)) {
+          this.listenInterval = this.nextInterval() * 0.6
+          this.listenIn = this.listenInterval
+          this.setState("roam")
+        }
+        break
+      }
+      case "recover": {
+        this.dir.set(this.pos.x - ctx.player.x, 0, this.pos.z - ctx.player.z).normalize()
+        moveWithWalls(this.pos, this.dir, dt * 3 * spd, 0.4)
+        if (this.stateTimer > 2.5) {
+          this.listenInterval = this.nextInterval()
+          this.listenIn = this.listenInterval
+          this.setState("roam")
+        }
+        break
+      }
+    }
+
+    if (moveTarget && speed > 0) {
+      const d = this.nav.direction(this.pos, moveTarget, dt, this.dir)
+      if (d) {
+        moveWithWalls(this.pos, d, dt * speed, 0.4)
+        this.faceTowards(this.pos.x + d.x, this.pos.z + d.z, dt * 8)
+      }
+    } else if (this.state === "listen") {
+      // it turns its head toward the room, not toward you
+      this.faceTowards(this.lastKnown.x, this.lastKnown.z, dt * 1.5)
+    }
+
+    if (dist < 1.35 && this.state !== "recover") {
+      ctx.damagePlayer(this.state === "hunt" ? 40 : 30, this.pos)
+      this.setState("recover")
+    }
+
+    // ---- animation ----
+    this.group.position.copy(this.pos)
+    const moving = speed > 0
+    this.gait += dt * (moving ? speed * 2.4 : 0.8)
+    this.legs.forEach((leg, i) => (leg.rotation.x = moving ? Math.sin(this.gait + i * Math.PI) * 0.5 : 0))
+    this.arms.forEach((arm, i) => {
+      arm.rotation.x = moving ? -Math.sin(this.gait + i * Math.PI) * 0.35 : Math.sin(t * 0.7 + i) * 0.04
+      if (this.state === "hunt") arm.rotation.x = -0.9 + Math.sin(this.gait * 2 + i) * 0.2
+    })
+    this.body.position.y = moving ? Math.abs(Math.sin(this.gait)) * 0.04 : 0
+    this.body.rotation.x = this.state === "hunt" ? 0.25 : 0
+    // listening: slow head tilts, mouth hanging open
+    const speaking = this.state === "listen" && this.stateTimer < 1.6
+    this.head.rotation.z = this.state === "listen" ? Math.sin(t * 1.3) * 0.45 : Math.sin(t * 9) * 0.04
+    const open = this.state === "hunt" ? 2.4 : speaking ? 1.6 + Math.sin(t * 18) * 0.5 : 1
+    this.mouth.scale.set(0.8, 1.2 * open, 1)
+  }
+
+  hud(): BossHud {
+    if (this.state === "listen")
+      return { name: this.name, label: "it's listening — don't move", value: this.listenLeft / this.listenTotal, tone: "hp" }
+    if (this.state === "hunt") return { name: this.name, label: "it found you — run", value: 1, tone: "hp" }
+    return {
+      name: this.name,
+      label: "keep moving",
+      value: Math.max(0, this.listenIn / Math.max(0.1, this.listenInterval)),
+      tone: "time",
+    }
+  }
+}

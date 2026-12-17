@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, useCallback } from "react"
 import { BackroomsEngine, type EngineSettings, type HudState, type RunStats } from "@/lib/backrooms/engine"
 import { saveStore, type SaveData } from "@/lib/backrooms/save"
 import type { Difficulty } from "@/lib/backrooms/difficulty"
+import type { LevelId } from "@/lib/backrooms/maze"
 import { Hud } from "./hud"
 import { TouchControls } from "./touch-controls"
 import { PauseOverlay } from "./pause-overlay"
@@ -15,6 +16,9 @@ interface GameCanvasProps {
   initialSave: SaveData | null
   /** used for new runs; a save carries its own */
   difficulty: Difficulty
+  /** level for new runs (a save carries its own), and stats carried over from the previous level */
+  level: LevelId
+  carry: { time: number; distance: number } | null
   onExit: (stats: RunStats) => void
   onDeath: (stats: RunStats) => void
   onQuit: () => void
@@ -25,6 +29,8 @@ export function GameCanvas({
   settings,
   initialSave,
   difficulty,
+  level,
+  carry,
   onExit,
   onDeath,
   onQuit,
@@ -61,7 +67,11 @@ export function GameCanvas({
       {
         onSave: (data) => saveStore.save(data),
         onHud: (s) => setHud(s),
-        onExit: (stats) => cbRef.current.onExit(stats),
+        onExit: (stats) => {
+        // give the cursor back — the next screen has buttons
+        if (document.pointerLockElement) document.exitPointerLock()
+        cbRef.current.onExit(stats)
+      },
         onDeath: (stats) => {
           if (document.pointerLockElement) document.exitPointerLock()
           cbRef.current.onDeath(stats)
@@ -85,6 +95,8 @@ export function GameCanvas({
       },
       initialSave,
       difficulty,
+      level,
+      carry,
     )
     engineRef.current = engine
     if (process.env.NODE_ENV === "development") {

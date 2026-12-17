@@ -1,5 +1,5 @@
 import * as THREE from "three"
-import { CELL, WALL_HEIGHT, getCell, isWall } from "./maze"
+import { CELL, WALL_HEIGHT, getCell, getLevel, isWall } from "./maze"
 import { hash2 } from "./rng"
 
 // ---------------------------------------------------------------------------
@@ -8,7 +8,18 @@ import { hash2 } from "./rng"
 // query the same specs the renderer uses.
 // ---------------------------------------------------------------------------
 
-export type PropKind = "graffiti" | "chair" | "boxes" | "puddle" | "hole" | "door" | "almond" | "cones"
+export type PropKind =
+  | "graffiti"
+  | "chair"
+  | "boxes"
+  | "puddle"
+  | "hole"
+  | "door"
+  | "almond"
+  | "cones"
+  | "crates"
+  | "drums"
+  | "pallet"
 
 export interface PropSpec {
   kind: PropKind
@@ -51,6 +62,7 @@ export function getCellProps(cx: number, cy: number): PropSpec[] {
 }
 
 function computeCellProps(cx: number, cy: number): PropSpec[] {
+  if (getLevel() === 1) return computeLevel1Props(cx, cy)
   const out: PropSpec[] = []
   // nothing in walls, the spawn room, or the hand-built special rooms
   if (isWall(cx, cy) || (Math.abs(cx) <= 1 && Math.abs(cy) <= 1)) return out
@@ -79,7 +91,7 @@ function computeCellProps(cx: number, cy: number): PropSpec[] {
       nx,
       nz,
       radius: 0,
-      variant: Math.floor(h(1205) * 1000),
+      variant: Math.floor(h(1205) * GRAFFITI_L0.length),
       key: key("g", cx, cy),
     })
   }
@@ -184,6 +196,104 @@ function computeCellProps(cx: number, cy: number): PropSpec[] {
   return out
 }
 
+/** Level 1: warehouse clutter — crates, drums, pallets, standing water. */
+function computeLevel1Props(cx: number, cy: number): PropSpec[] {
+  const out: PropSpec[] = []
+  if (isWall(cx, cy) || (Math.abs(cx) <= 1 && Math.abs(cy) <= 1)) return out
+  // graffiti only on concrete, never on the shelving
+  const walls = DIRS.filter(([dx, dy]) => isWall(cx + dx, cy + dy))
+  const concrete = walls.filter(([dx, dy]) => getCell(cx + dx, cy + dy).kind !== "rack")
+  const ox = cx * CELL
+  const oz = cy * CELL
+  const h = (salt: number) => hash2(cx, cy, salt)
+  const jitter = (salt: number, amt: number) => (h(salt) - 0.5) * amt
+  const pick = (list: [number, number][], salt: number) => list[Math.floor(h(salt) * list.length) % list.length]
+
+  if (concrete.length && h(2201) < 0.07) {
+    const [dx, dy] = pick(concrete, 2202)
+    const along = (h(2203) - 0.5) * 2.2
+    out.push({
+      kind: "graffiti",
+      x: ox + dx * (CELL / 2 - 0.012) + (dy !== 0 ? along : 0),
+      z: oz + dy * (CELL / 2 - 0.012) + (dx !== 0 ? along : 0),
+      y: 1.0 + h(2204) * 0.9,
+      rot: Math.atan2(-dx, -dy),
+      nx: -dx,
+      nz: -dy,
+      radius: 0,
+      variant: GRAFFITI_L0.length + Math.floor(h(2205) * GRAFFITI_L1.length),
+      key: key("g", cx, cy),
+    })
+  }
+
+  const m = h(2301)
+  if (m < 0.06) {
+    // crate stack, usually shoved against something
+    const near = walls.length && h(2302) < 0.7
+    const [dx, dy] = near ? pick(walls, 2303) : [0, 0]
+    out.push({
+      kind: "crates",
+      x: ox + dx * 1.3 + (near ? (dy ? jitter(2304, 1.6) : 0) : jitter(2304, 2)),
+      z: oz + dy * 1.3 + (near ? (dx ? jitter(2304, 1.6) : 0) : jitter(2305, 2)),
+      rot: near ? Math.atan2(dx, dy) : h(2306) * Math.PI,
+      radius: 0.7,
+      variant: Math.floor(h(2307) * 3),
+      key: key("x", cx, cy),
+    })
+  } else if (m < 0.09) {
+    out.push({
+      kind: "drums",
+      x: ox + jitter(2311, 2.2),
+      z: oz + jitter(2312, 2.2),
+      rot: h(2313) * Math.PI * 2,
+      radius: 0.55,
+      variant: Math.floor(h(2314) * 4),
+      key: key("r", cx, cy),
+    })
+  } else if (m < 0.115) {
+    out.push({
+      kind: "pallet",
+      x: ox + jitter(2321, 2),
+      z: oz + jitter(2322, 2),
+      rot: h(2323) * Math.PI,
+      radius: 0,
+      variant: Math.floor(h(2324) * 2),
+      key: key("t", cx, cy),
+    })
+  } else if (m < 0.19) {
+    out.push({
+      kind: "puddle",
+      x: ox + jitter(2331, 2),
+      z: oz + jitter(2332, 2),
+      rot: h(2333) * Math.PI,
+      radius: 0,
+      variant: Math.floor(h(2334) * 1000),
+      key: key("p", cx, cy),
+    })
+  } else if (m < 0.202) {
+    out.push({
+      kind: "almond",
+      x: ox + jitter(2341, 2.4),
+      z: oz + jitter(2342, 2.4),
+      rot: h(2343) * Math.PI * 2,
+      radius: 0,
+      variant: 0,
+      key: key("a", cx, cy),
+    })
+  } else if (m < 0.215) {
+    out.push({
+      kind: "cones",
+      x: ox + jitter(2351, 2),
+      z: oz + jitter(2352, 2),
+      rot: h(2353) * Math.PI * 2,
+      radius: 0.3,
+      variant: Math.floor(h(2354) * 3),
+      key: key("k", cx, cy),
+    })
+  }
+  return out
+}
+
 function key(prefix: string, cx: number, cy: number) {
   return `${prefix}:${cx},${cy}`
 }
@@ -193,7 +303,7 @@ function key(prefix: string, cx: number, cy: number) {
 // shared across chunks. `isShared` lets the engine skip them on chunk dispose.
 // ---------------------------------------------------------------------------
 
-const GRAFFITI: { text: string; size: number; color: string }[] = [
+const GRAFFITI_L0: { text: string; size: number; color: string }[] = [
   { text: "IT HEARS YOU", size: 70, color: "40,26,16" },
   { text: "DON'T RUN", size: 86, color: "40,26,16" },
   { text: "KEEP THE LIGHT ON IT", size: 52, color: "40,26,16" },
@@ -211,6 +321,22 @@ const GRAFFITI: { text: string; size: number; color: string }[] = [
   { text: "#hands", size: 0, color: "60,30,20" },
   { text: "#hands", size: 0, color: "70,20,14" },
 ]
+
+// Level 1: stencilled warehouse markings and warnings left by people who came before
+const GRAFFITI_L1: { text: string; size: number; color: string }[] = [
+  { text: "DON'T ANSWER IT", size: 64, color: "20,20,20" },
+  { text: "STAND STILL WHEN IT ASKS", size: 46, color: "20,20,20" },
+  { text: "IT USES OUR VOICES", size: 54, color: "110,20,14" },
+  { text: "THAT WASN'T ME", size: 66, color: "20,20,20" },
+  { text: "ELEVATOR WORKS", size: 62, color: "20,20,20" },
+  { text: "AISLE 9", size: 96, color: "200,170,40" },
+  { text: "LIGHTS OFF WHEN IT LISTENS", size: 44, color: "110,20,14" },
+  { text: "#tally", size: 0, color: "20,20,20" },
+  { text: "#hands", size: 0, color: "60,20,14" },
+  { text: "→", size: 150, color: "200,170,40" },
+]
+
+const GRAFFITI = [...GRAFFITI_L0, ...GRAFFITI_L1]
 
 export class PropFactory {
   private geos = new Set<THREE.BufferGeometry>()
@@ -231,6 +357,9 @@ export class PropFactory {
   private door!: { slab: THREE.BoxGeometry; frame: THREE.BoxGeometry; knob: THREE.SphereGeometry; mats: THREE.MeshStandardMaterial[]; frameMat: THREE.MeshStandardMaterial; knobMat: THREE.MeshStandardMaterial }
   private bottle!: { body: THREE.CylinderGeometry; cap: THREE.CylinderGeometry; label: THREE.CylinderGeometry; bodyMat: THREE.Material; capMat: THREE.Material; labelMat: THREE.Material }
   private cone!: { geo: THREE.ConeGeometry; base: THREE.BoxGeometry; mat: THREE.Material; stripe: THREE.CylinderGeometry; stripeMat: THREE.Material }
+  private crate!: { geo: THREE.BoxGeometry; mats: THREE.Material[] }
+  private drum!: { geo: THREE.CylinderGeometry; ring: THREE.TorusGeometry; mats: THREE.Material[]; ringMat: THREE.Material }
+  private pallet!: { slat: THREE.BoxGeometry; block: THREE.BoxGeometry; mat: THREE.Material }
 
   constructor(private anisotropy = 4) {
     this.graffitiGeo = this.g(new THREE.PlaneGeometry(1, 1))
@@ -258,6 +387,7 @@ export class PropFactory {
     this.buildDoor()
     this.buildBottle()
     this.buildCones()
+    this.buildWarehouse()
   }
 
   isShared(o: THREE.BufferGeometry | THREE.Material) {
@@ -282,6 +412,12 @@ export class PropFactory {
         return this.placeBottle(spec)
       case "cones":
         return this.placeCones(spec)
+      case "crates":
+        return this.placeCrates(spec)
+      case "drums":
+        return this.placeDrums(spec)
+      case "pallet":
+        return this.placePallet(spec)
     }
   }
 
@@ -642,6 +778,144 @@ export class PropFactory {
       stripe: this.g(new THREE.CylinderGeometry(0.06, 0.075, 0.07, 12, 1, true).translate(0, 0.3, 0)),
       stripeMat: this.m(new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.6 })),
     }
+  }
+
+  // ---- warehouse (Level 1) ----
+  private buildWarehouse() {
+    const crateTex = (stencil: string, base: string) => {
+      const c = document.createElement("canvas")
+      c.width = c.height = 128
+      const ctx = c.getContext("2d")!
+      ctx.fillStyle = base
+      ctx.fillRect(0, 0, 128, 128)
+      // planks
+      for (let y = 0; y < 128; y += 21) {
+        ctx.fillStyle = "rgba(0,0,0,0.25)"
+        ctx.fillRect(0, y, 128, 2)
+        for (let i = 0; i < 40; i++) {
+          ctx.fillStyle = `rgba(40,25,10,${Math.random() * 0.15})`
+          ctx.fillRect(Math.random() * 128, y + Math.random() * 20, 10 + Math.random() * 20, 1)
+        }
+      }
+      // frame
+      ctx.strokeStyle = "rgba(30,18,6,0.55)"
+      ctx.lineWidth = 10
+      ctx.strokeRect(5, 5, 118, 118)
+      ctx.beginPath()
+      ctx.moveTo(8, 8)
+      ctx.lineTo(120, 120)
+      ctx.stroke()
+      ctx.fillStyle = "rgba(20,20,20,0.6)"
+      ctx.font = "bold 18px monospace"
+      ctx.textAlign = "center"
+      ctx.fillText(stencil, 64, 70)
+      return this.tex(c)
+    }
+    const crateGeo = this.g(new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0))
+    this.crate = {
+      geo: crateGeo,
+      mats: [
+        this.m(new THREE.MeshStandardMaterial({ map: crateTex("SUPPLY", "#8a6a42"), roughness: 0.95 })),
+        this.m(new THREE.MeshStandardMaterial({ map: crateTex("FRAGILE", "#7a5e3a"), roughness: 0.95 })),
+        this.m(new THREE.MeshStandardMaterial({ map: crateTex("L-1", "#6e5a40"), roughness: 0.95 })),
+      ],
+    }
+    this.drum = {
+      geo: this.g(new THREE.CylinderGeometry(0.29, 0.29, 0.88, 16).translate(0, 0.44, 0)),
+      ring: this.g(new THREE.TorusGeometry(0.295, 0.015, 4, 16)),
+      mats: [0x1f3f7a, 0x7a2a1f, 0x3a3a36, 0x5a4a20].map((c) =>
+        this.m(new THREE.MeshStandardMaterial({ color: c, roughness: 0.55, metalness: 0.5 })),
+      ),
+      ringMat: this.m(new THREE.MeshStandardMaterial({ color: 0x222220, roughness: 0.5, metalness: 0.7 })),
+    }
+    this.pallet = {
+      slat: this.g(new THREE.BoxGeometry(1.2, 0.025, 0.12)),
+      block: this.g(new THREE.BoxGeometry(0.12, 0.1, 0.12)),
+      mat: this.m(new THREE.MeshStandardMaterial({ color: 0x8a7350, roughness: 1 })),
+    }
+  }
+
+  private placeCrates(spec: PropSpec) {
+    const g = new THREE.Group()
+    const layouts: [number, number, number, number, number][][] = [
+      // x, y, z, size, rotY
+      [
+        [0, 0, 0, 1, 0],
+        [0.05, 1, 0, 0.8, 0.3],
+      ],
+      [
+        [-0.55, 0, 0, 1, 0.05],
+        [0.55, 0, 0.05, 1, -0.1],
+        [0, 1, 0, 0.9, 0.2],
+      ],
+      [
+        [0, 0, 0, 1.1, 0],
+        [0.3, 0, 0.75, 0.6, 0.4],
+      ],
+    ]
+    layouts[spec.variant % layouts.length].forEach(([x, y, z, sz, r], i) => {
+      const b = new THREE.Mesh(this.crate.geo, this.crate.mats[(spec.variant + i) % this.crate.mats.length])
+      b.scale.setScalar(sz)
+      b.position.set(x, y, z)
+      b.rotation.y = r
+      g.add(b)
+    })
+    g.position.set(spec.x, 0, spec.z)
+    g.rotation.y = spec.rot
+    return g
+  }
+
+  private placeDrums(spec: PropSpec) {
+    const g = new THREE.Group()
+    const count = 1 + (spec.variant % 3)
+    for (let i = 0; i < count; i++) {
+      const drum = new THREE.Group()
+      const body = new THREE.Mesh(this.drum.geo, this.drum.mats[(spec.variant + i) % this.drum.mats.length])
+      drum.add(body)
+      for (const y of [0.3, 0.6]) {
+        const ring = new THREE.Mesh(this.drum.ring, this.drum.ringMat)
+        ring.rotation.x = Math.PI / 2
+        ring.position.y = y
+        drum.add(ring)
+      }
+      const a = (i / count) * Math.PI * 2
+      drum.position.set(count > 1 ? Math.cos(a) * 0.33 : 0, 0, count > 1 ? Math.sin(a) * 0.33 : 0)
+      // one of them tipped over
+      if (spec.variant === 3 && i === 0) {
+        drum.rotation.z = Math.PI / 2
+        drum.position.set(0.5, 0.29, 0)
+      }
+      g.add(drum)
+    }
+    g.position.set(spec.x, 0, spec.z)
+    g.rotation.y = spec.rot
+    return g
+  }
+
+  private placePallet(spec: PropSpec) {
+    const g = new THREE.Group()
+    const p = this.pallet
+    for (let i = 0; i < 7; i++) {
+      const s = new THREE.Mesh(p.slat, p.mat)
+      s.position.set(0, 0.1125, -0.48 + i * 0.16)
+      g.add(s)
+    }
+    for (const x of [-0.5, 0, 0.5])
+      for (const z of [-0.45, 0, 0.45]) {
+        const b = new THREE.Mesh(p.block, p.mat)
+        b.position.set(x, 0.05, z)
+        g.add(b)
+      }
+    // sometimes stacked
+    if (spec.variant === 1) {
+      const top = g.clone()
+      top.position.y = 0.13
+      top.rotation.y = 0.15
+      g.add(top)
+    }
+    g.position.set(spec.x, 0, spec.z)
+    g.rotation.y = spec.rot
+    return g
   }
 
   private placeCones(spec: PropSpec) {

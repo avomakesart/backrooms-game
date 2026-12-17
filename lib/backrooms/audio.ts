@@ -746,6 +746,29 @@ export class AudioEngine {
     for (let i = 0; i < 6; i++) setTimeout(() => this.flickerPop(), 250 + i * 140 + Math.random() * 80)
   }
 
+  /** A single water drip somewhere in the dark. */
+  drip() {
+    if (!this.ctx) return
+    const ctx = this.ctx
+    const now = ctx.currentTime
+    const g = ctx.createGain()
+    g.gain.setValueAtTime(0.025 + Math.random() * 0.03, now)
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.25)
+    const pan = ctx.createStereoPanner()
+    pan.pan.value = Math.random() * 2 - 1
+    g.connect(pan)
+    pan.connect(this.reverbSend!)
+    pan.connect(this.master!)
+    const o = ctx.createOscillator()
+    o.type = "sine"
+    const f = 900 + Math.random() * 900
+    o.frequency.setValueAtTime(f, now)
+    o.frequency.exponentialRampToValueAtTime(f * 0.45, now + 0.12)
+    o.connect(g)
+    o.start(now)
+    o.stop(now + 0.26)
+  }
+
   /** Two quick gulps — drinking almond water. */
   drink() {
     if (!this.ctx) return
