@@ -1,7 +1,9 @@
 import * as THREE from "three"
 import type { AudioEngine } from "./audio"
-import { worldToCell, cellToWorld } from "./maze"
+import { worldToCell, cellToWorld, isWall } from "./maze"
 import { Navigator, lineOfSight, moveWithWalls, pickReachableCell } from "./nav"
+import type { DifficultyParams } from "./difficulty"
+import type { VoiceLine } from "./voices"
 
 // ---------------------------------------------------------------------------
 // Boss encounters. Each tape the player recovers wakes something up.
@@ -29,6 +31,15 @@ export interface BossContext {
   setDarkness(v: number): void
   setStatic(v: number): void
   event(label: string): void
+  diff: DifficultyParams
+  /** player velocity on the XZ plane, m/s */
+  velocity: THREE.Vector3
+  /** camera forward flattened to XZ, unit length */
+  facing: THREE.Vector3
+  /** exit door position once it exists */
+  exit(): THREE.Vector3 | null
+  /** play a voice line from a world position */
+  voice(lines: VoiceLine[], from: THREE.Vector3): void
 }
 
 export type BossBarTone = "time" | "hp" | "exit"
@@ -58,6 +69,15 @@ export abstract class Boss {
 
   abstract update(dt: number, t: number): void
   abstract hud(): BossHud
+
+  /** where the player will be in `secs` seconds if they keep moving (clamped to open space) */
+  protected predictPlayer(secs: number, out = new THREE.Vector3()) {
+    const { player, velocity } = this.ctx
+    out.set(player.x + velocity.x * secs, 0, player.z + velocity.z * secs)
+    const c = worldToCell(out.x, out.z)
+    if (isWall(c.cx, c.cy)) out.copy(player)
+    return out
+  }
 
   protected distToPlayer() {
     return Math.hypot(this.ctx.player.x - this.pos.x, this.ctx.player.z - this.pos.z)
@@ -137,6 +157,9 @@ export class Howler extends Boss {
   private gait = 0
   private lungeDir = new THREE.Vector3()
   private legs: { hip: THREE.Object3D; knee: THREE.Object3D; phase: number }[] = []
+  private predicted = new THREE.Vector3()
+  /** nightmare: alternates between tracking you and cutting you off */
+  private ambush = false
   private jaw!: THREE.Mesh
   private mouthGlow!: THREE.MeshBasicMaterial
   private body!: THREE.Group
@@ -249,7 +272,9 @@ export class Howler extends Boss {
     const dist = this.distToPlayer()
     const eye = this.tmp.set(this.pos.x, 1.0, this.pos.z)
     const sees = dist < 16 && lineOfSight(eye, ctx.player)
-    const hearRange = 5 + ctx.noise() * 26
+    const hearRange = (5 + ctx.noise() * 26) * ctx.diff.hearing
+    const smart = ctx.diff.smart
+    const spd = ctx.diff.monsterSpeed
 
     if (this.elapsed >= this.duration && this.state !== "leave") {
       this.setState("leave")
@@ -271,7 +296,7 @@ export class Howler extends Boss {
           }
         }
         target = this.lastHeard
-        speed = 3.4
+        speed = 3.4 * spd
         if (Math.hypot(this.lastHeard.x - this.pos.x, this.lastHeard.z - this.pos.z) < 1.5) this.setState("sniff")
         this.howlTimer -= dt
         if (this.howlTimer <= 0) {
@@ -286,18 +311,31 @@ export class Howler extends Boss {
           this.setState(sees ? "chase" : "stalk")
           break
         }
-        if (this.stateTimer > 1.8) {
-          // it always drifts toward the player's general area
-          const a = ctx.rng() * Math.PI * 2
-          const r = 4 + ctx.rng() * 8
-          this.lastHeard.set(ctx.player.x + Math.cos(a) * r, 0, ctx.player.z + Math.sin(a) * r)
+        if (this.stateTimer > 1.8 * ctx.diff.reaction) {
+          if (smart) {
+            // it reasons about where you're going: alternate between your trail and a cut-off point ahead of you
+            this.ambush = !this.ambush
+            if (this.ambush) {
+              const ahead = this.tmp.copy(ctx.facing).multiplyScalar(9).add(ctx.player)
+              const c = worldToCell(ahead.x, ahead.z)
+              this.lastHeard.copy(isWall(c.cx, c.cy) ? ctx.player : ahead)
+            } else {
+              this.predictPlayer(2.5, this.lastHeard)
+            }
+          } else {
+            // it always drifts toward the player's general area
+            const a = ctx.rng() * Math.PI * 2
+            const r = 4 + ctx.rng() * 8
+            this.lastHeard.set(ctx.player.x + Math.cos(a) * r, 0, ctx.player.z + Math.sin(a) * r)
+          }
           this.setState("stalk")
         }
         break
       }
       case "chase": {
-        target = ctx.player
-        speed = 5.1
+        // smart: run at where you'll be, not where you are
+        target = smart ? this.predictPlayer(Math.min(0.8, dist / 6), this.predicted) : ctx.player
+        speed = 5.1 * spd
         this.lastHeard.copy(ctx.player)
         ctx.fx({ distort: 0.5 })
         if (sees && dist < 3.6) {
@@ -305,7 +343,11 @@ export class Howler extends Boss {
           ctx.audio.growl()
         } else if (!sees && dist > hearRange) {
           // lost sight and can't hear you
-          if (this.stateTimer > 2.5) this.setState("stalk")
+          if (this.stateTimer > 2.5) {
+            // smart: search where your momentum was carrying you
+            if (smart) this.predictPlayer(3, this.lastHeard)
+            this.setState("stalk")
+          }
         } else {
           this.stateTimer = Math.min(this.stateTimer, 1)
         }
@@ -313,14 +355,15 @@ export class Howler extends Boss {
       }
       case "windup": {
         this.faceTowards(ctx.player.x, ctx.player.z, dt * 10)
-        if (this.stateTimer > 0.28) {
-          this.lungeDir.set(ctx.player.x - this.pos.x, 0, ctx.player.z - this.pos.z).normalize()
+        if (this.stateTimer > 0.28 * ctx.diff.reaction) {
+          const aim = smart ? this.predictPlayer(0.3, this.predicted) : ctx.player
+          this.lungeDir.set(aim.x - this.pos.x, 0, aim.z - this.pos.z).normalize()
           this.setState("lunge")
         }
         break
       }
       case "lunge": {
-        moveWithWalls(this.pos, this.lungeDir, dt * 10.5, 0.45)
+        moveWithWalls(this.pos, this.lungeDir, dt * 10.5 * spd, 0.45)
         if (dist < 1.25) {
           ctx.damagePlayer(34, this.pos)
           ctx.audio.growl()
@@ -331,14 +374,14 @@ export class Howler extends Boss {
         break
       }
       case "recover": {
-        if (this.stateTimer > 1.1) this.setState(sees ? "chase" : "stalk")
+        if (this.stateTimer > 1.1 * ctx.diff.reaction) this.setState(sees ? "chase" : "stalk")
         break
       }
       case "retreat": {
         this.dir.set(this.pos.x - ctx.player.x, 0, this.pos.z - ctx.player.z).normalize()
         moveWithWalls(this.pos, this.dir, dt * 5, 0.45)
         speed = 5
-        if (this.stateTimer > 2.6) this.setState("stalk")
+        if (this.stateTimer > (smart ? 1.4 : 2.6)) this.setState("stalk")
         break
       }
       case "leave": {
@@ -486,6 +529,7 @@ export class Grin extends Boss {
   private dying = 0
   private darkness = 0
   private y = 1.7
+  private dodgeSide = 1
 
   constructor(ctx: BossContext) {
     super(ctx)
@@ -546,9 +590,15 @@ export class Grin extends Boss {
       // pushed back by the light
       this.dir.set(this.pos.x - ctx.player.x, 0, this.pos.z - ctx.player.z).normalize()
       this.pos.addScaledVector(this.dir, dt * 1.4)
+      if (ctx.diff.smart) {
+        // it slides sideways out of the beam instead of just taking it
+        this.pos.x += -this.dir.z * this.dodgeSide * dt * 2.3
+        this.pos.z += this.dir.x * this.dodgeSide * dt * 2.3
+        if (ctx.rng() < dt * 0.6) this.dodgeSide *= -1
+      }
       ctx.fx({ glitch: 0.25, distort: 0.35 })
       if (this.burnTime > 0.15 && ctx.rng() < dt * 2.5) ctx.audio.shriek()
-      if (this.burnTime > 2.2 && this.hp > 0) {
+      if (this.burnTime > 2.2 * ctx.diff.reaction && this.hp > 0) {
         // it can't stand it — it blinks somewhere else in the dark
         this.blink()
       }
@@ -556,8 +606,11 @@ export class Grin extends Boss {
       this.burnTime = Math.max(0, this.burnTime - dt * 2)
       this.flinch = Math.max(0, this.flinch - dt * 2)
       // drift through walls toward the player, faster as it gets hurt
-      const speed = 1.5 + (1 - this.hp) * 1.4
-      this.dir.set(ctx.player.x - this.pos.x, 0, ctx.player.z - this.pos.z)
+      const speed = (1.5 + (1 - this.hp) * 1.4) * ctx.diff.monsterSpeed
+      // smart: it circles round to come at your back
+      const tx = ctx.diff.smart && dist > 2.5 ? ctx.player.x - ctx.facing.x * 2.5 : ctx.player.x
+      const tz = ctx.diff.smart && dist > 2.5 ? ctx.player.z - ctx.facing.z * 2.5 : ctx.player.z
+      this.dir.set(tx - this.pos.x, 0, tz - this.pos.z)
       if (this.dir.lengthSq() > 1e-4) this.pos.addScaledVector(this.dir.normalize(), dt * speed)
     }
 
@@ -630,6 +683,8 @@ export class StretchedMan extends Boss {
   private armL!: THREE.Object3D
   private armR!: THREE.Object3D
   private lastObserved = false
+  private voiceTimer = 5
+  private blockTimer = 8
   /** set by the engine each frame: 0..1 progress toward the exit */
   exitProgress = 0
 
@@ -711,7 +766,7 @@ export class StretchedMan extends Boss {
     if (observed) {
       this.stare += dt
       // staring too long wears you down
-      if (this.stare > 3) ctx.damagePlayer(dt * 5, this.pos)
+      if (this.stare > 3 * ctx.diff.reaction) ctx.damagePlayer(dt * 5, this.pos)
       ctx.fx({ distort: Math.min(0.9, 0.2 + this.stare * 0.12) })
       ctx.setStatic(Math.min(1, 0.25 + this.stare * 0.15) * THREE.MathUtils.clamp(1.2 - dist / 25, 0.2, 1))
       if (!this.lastObserved) ctx.audio.flickerPop()
@@ -722,12 +777,38 @@ export class StretchedMan extends Boss {
       ctx.setStatic(0.08)
       const d = this.nav.direction(this.pos, ctx.player, dt, this.dir)
       if (d) {
-        moveWithWalls(this.pos, d, dt * 6.8, 0.35)
+        moveWithWalls(this.pos, d, dt * 6.8 * ctx.diff.monsterSpeed, 0.35)
         this.faceTowards(ctx.player.x, ctx.player.z, 1)
+      }
+      // it talks when you can't see it
+      this.voiceTimer -= dt
+      if (this.voiceTimer <= 0 && dist < 16) {
+        this.voiceTimer = 7 + ctx.rng() * 6
+        ctx.voice(["dont_look", "i_see_you", "its_okay", "whisper"], this.pos)
+      }
+      // smart: once you're closing on the exit, it gets there first
+      this.blockTimer -= dt
+      const exit = ctx.exit()
+      if (ctx.diff.smart && exit && this.blockTimer <= 0) {
+        const pToExit = Math.hypot(exit.x - ctx.player.x, exit.z - ctx.player.z)
+        const meToExit = Math.hypot(exit.x - this.pos.x, exit.z - this.pos.z)
+        if (pToExit < 18 && meToExit > pToExit) {
+          this.blockTimer = 12
+          const ex = worldToCell(exit.x, exit.z)
+          const c = pickReachableCell(ex, 1, 2, ctx.rng)
+          if (c) {
+            const w = cellToWorld(c.cx, c.cy)
+            const p = this.tmp.set(w.x, 1.6, w.z)
+            if (!ctx.isObserved(p)) {
+              this.pos.set(w.x, 0, w.z)
+              ctx.audio.distantFootstep()
+            }
+          }
+        }
       }
       // if it falls behind it simply appears closer
       this.teleportTimer -= dt
-      if (this.teleportTimer <= 0 && dist > 22) {
+      if (this.teleportTimer <= 0 && dist > (ctx.diff.smart ? 14 : 22)) {
         this.teleportTimer = 5 + ctx.rng() * 4
         this.placeNearPlayer(4, 6)
         ctx.audio.distantFootstep()

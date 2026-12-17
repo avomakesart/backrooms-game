@@ -1,6 +1,9 @@
 // Fully procedural audio. No external assets — every sound is synthesized with
 // the Web Audio API so the dread layers (buzz, HVAC, drones, whispers, chase)
-// can be mixed and modulated in real time.
+// can be mixed and modulated in real time. The one exception is optional
+// recorded voice lines (see voices.ts), which fall back to synthesis.
+
+import { voiceUrls, type VoiceLine } from "./voices"
 
 export class AudioEngine {
   private ctx: AudioContext | null = null
@@ -410,6 +413,182 @@ export class AudioEngine {
     o.stop(now + 1.2)
   }
 
+  // ---------- voices ----------
+
+  /** decoded takes per line; empty array = known missing (use synth) */
+  private voiceCache = new Map<VoiceLine, AudioBuffer[]>()
+  private voiceLoading = new Map<VoiceLine, Promise<AudioBuffer[]>>()
+  private lastVoiceAt = 0
+
+  private loadVoice(id: VoiceLine): Promise<AudioBuffer[]> {
+    const cached = this.voiceCache.get(id)
+    if (cached) return Promise.resolve(cached)
+    const pending = this.voiceLoading.get(id)
+    if (pending) return pending
+    const ctx = this.ctx!
+    const p = voiceUrls(id)
+      .then((urls) =>
+        Promise.all(
+          urls.map(async (url) => {
+            try {
+              const res = await fetch(url)
+              if (!res.ok) return null
+              return await ctx.decodeAudioData(await res.arrayBuffer())
+            } catch {
+              return null
+            }
+          }),
+        ),
+      )
+      .then((bufs) => {
+        const ok = bufs.filter((b): b is AudioBuffer => !!b)
+        this.voiceCache.set(id, ok)
+        this.voiceLoading.delete(id)
+        return ok
+      })
+    this.voiceLoading.set(id, p)
+    return p
+  }
+
+  /** Warm the cache so the first line isn't late. */
+  preloadVoices(ids: VoiceLine[]) {
+    if (!this.ctx) return
+    ids.forEach((id) => void this.loadVoice(id))
+  }
+
+  /**
+   * Speak a line from somewhere in the world.
+   * pan: -1 (left) .. 1 (right). distance in metres (muffles + quiets it).
+   */
+  async voice(id: VoiceLine, pan = 0, distance = 6) {
+    if (!this.ctx || !this.master || !this.reverbSend) return
+    const ctx = this.ctx
+    // never talk over itself
+    if (ctx.currentTime - this.lastVoiceAt < 2.5) return
+    this.lastVoiceAt = ctx.currentTime
+
+    const takes = await this.loadVoice(id)
+    if (!this.ctx) return
+    const near = Math.max(0, Math.min(1, 1 - distance / 30))
+
+    // shared chain: muffled with distance, panned, mostly dry when close / wet when far
+    const out = ctx.createGain()
+    out.gain.value = 0.25 + near * 0.9
+    const lp = ctx.createBiquadFilter()
+    lp.type = "lowpass"
+    lp.frequency.value = 900 + near * 4200
+    const hp = ctx.createBiquadFilter()
+    hp.type = "highpass"
+    hp.frequency.value = 140
+    const panner = ctx.createStereoPanner()
+    panner.pan.value = Math.max(-1, Math.min(1, pan))
+    const dry = ctx.createGain()
+    dry.gain.value = 0.35 + near * 0.5
+    const wet = ctx.createGain()
+    wet.gain.value = 0.9 - near * 0.4
+    out.connect(hp)
+    hp.connect(lp)
+    lp.connect(panner)
+    panner.connect(dry)
+    panner.connect(wet)
+    dry.connect(this.master)
+    wet.connect(this.reverbSend)
+
+    if (!takes.length) {
+      this.babble(out, id === "whisper" ? 2.2 : 0.9 + Math.random() * 0.6)
+      return
+    }
+
+    let buf = takes[Math.floor(Math.random() * takes.length)]
+    // sometimes it's played backwards — wrong in a way that's hard to place
+    if (Math.random() < 0.12) buf = this.reversed(buf)
+    const now = ctx.currentTime
+    const rate = 0.8 + Math.random() * 0.12 // pitched down, never quite the same
+    let t = now
+    // occasional tape-stutter on the first syllable
+    if (Math.random() < 0.3) {
+      for (let i = 0; i < 2; i++) {
+        const s = ctx.createBufferSource()
+        s.buffer = buf
+        s.playbackRate.value = rate
+        s.connect(out)
+        s.start(t, 0, 0.12)
+        t += 0.12 / rate + 0.03
+      }
+    }
+    const src = ctx.createBufferSource()
+    src.buffer = buf
+    src.playbackRate.value = rate
+    // slow pitch wobble, like a warped tape
+    const wob = ctx.createOscillator()
+    wob.frequency.value = 0.6 + Math.random()
+    const wobGain = ctx.createGain()
+    wobGain.gain.value = 18
+    wob.connect(wobGain)
+    wobGain.connect(src.detune)
+    src.connect(out)
+    src.start(t)
+    wob.start(t)
+    wob.stop(t + buf.duration / rate + 0.1)
+  }
+
+  private reversed(buf: AudioBuffer) {
+    const ctx = this.ctx!
+    const r = ctx.createBuffer(buf.numberOfChannels, buf.length, buf.sampleRate)
+    for (let c = 0; c < buf.numberOfChannels; c++) {
+      const src = buf.getChannelData(c)
+      const dst = r.getChannelData(c)
+      for (let i = 0; i < src.length; i++) dst[i] = src[src.length - 1 - i]
+    }
+    return r
+  }
+
+  /** Fallback: syllable-shaped breathy noise through moving formants — speech-like, no words. */
+  private babble(out: AudioNode, duration: number) {
+    const ctx = this.ctx!
+    const now = ctx.currentTime
+    const src = this.noiseSource(false)
+    // brown noise is too dark for breath; tilt it up
+    const tilt = ctx.createBiquadFilter()
+    tilt.type = "highshelf"
+    tilt.frequency.value = 1500
+    tilt.gain.value = 18
+    const env = ctx.createGain()
+    env.gain.value = 0
+    const f1 = ctx.createBiquadFilter()
+    const f2 = ctx.createBiquadFilter()
+    f1.type = f2.type = "bandpass"
+    f1.Q.value = 6
+    f2.Q.value = 8
+    src.connect(tilt)
+    tilt.connect(f1)
+    tilt.connect(f2)
+    f1.connect(env)
+    f2.connect(env)
+    env.connect(out)
+    // vowel-ish formant pairs
+    const vowels = [
+      [700, 1200],
+      [400, 2000],
+      [300, 870],
+      [600, 1700],
+      [500, 1000],
+    ]
+    let t = now
+    while (t < now + duration) {
+      const syl = 0.1 + Math.random() * 0.16
+      const [a, b] = vowels[Math.floor(Math.random() * vowels.length)]
+      f1.frequency.setTargetAtTime(a, t, 0.03)
+      f2.frequency.setTargetAtTime(b, t, 0.03)
+      env.gain.setTargetAtTime(0.5 + Math.random() * 0.5, t, 0.02)
+      env.gain.setTargetAtTime(0.02, t + syl * 0.7, 0.03)
+      t += syl + (Math.random() < 0.2 ? 0.15 : 0.03)
+    }
+    env.gain.setTargetAtTime(0, t, 0.05)
+    src.start(now)
+    src.stop(t + 0.3)
+  }
+
   /** Two quick gulps — drinking almond water. */
   drink() {
     if (!this.ctx) return
@@ -443,7 +622,7 @@ export class AudioEngine {
     const shaper = ctx.createWaveShaper()
     const curve = new Float32Array(256)
     for (let i = 0; i < 256; i++) {
-      const x = (i / 128) - 1
+      const x = i / 128 - 1
       curve[i] = Math.tanh(x * 8)
     }
     shaper.curve = curve
@@ -615,6 +794,8 @@ export class AudioEngine {
     } catch {}
     this.ctx = null
     this.staticGain = null
+    this.voiceCache.clear()
+    this.voiceLoading.clear()
     this.started = false
   }
 }

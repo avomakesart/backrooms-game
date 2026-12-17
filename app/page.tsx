@@ -4,6 +4,7 @@ import { useState, useCallback, useEffect } from "react"
 import dynamic from "next/dynamic"
 import type { EngineSettings, RunStats } from "@/lib/backrooms/engine"
 import { saveStore, type SaveData } from "@/lib/backrooms/save"
+import type { Difficulty } from "@/lib/backrooms/difficulty"
 import { TitleScreen } from "@/components/game/title-screen"
 import { SettingsScreen } from "@/components/game/settings-screen"
 import { EndingScreen } from "@/components/game/ending-screen"
@@ -33,6 +34,7 @@ export default function Page() {
   // bump to force a fresh GameCanvas (new run) on retry
   const [runId, setRunId] = useState(0)
   const [initialSave, setInitialSave] = useState<SaveData | null>(null)
+  const [difficulty, setDifficulty] = useState<Difficulty>("normal")
   // read storage after mount so server and client render the same markup
   const [savedRun, setSavedRun] = useState<SaveData | null>(null)
 
@@ -54,10 +56,14 @@ export default function Page() {
     setRunId((n) => n + 1)
     setScreen("game")
   }, [])
-  const newGame = useCallback(() => {
-    saveStore.clear()
-    launch(null)
-  }, [launch])
+  const newGame = useCallback(
+    (d: Difficulty) => {
+      saveStore.clear()
+      setDifficulty(d)
+      launch(null)
+    },
+    [launch],
+  )
   // continue / rewind: resume from the last autosave or checkpoint
   const continueRun = useCallback(() => launch(saveStore.load()), [launch])
 
@@ -79,6 +85,7 @@ export default function Page() {
           key={runId}
           settings={settings}
           initialSave={initialSave}
+          difficulty={difficulty}
           onExit={(s) => {
             // the run is over — nothing left to continue
             saveStore.clear()

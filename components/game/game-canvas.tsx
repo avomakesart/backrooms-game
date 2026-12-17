@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, useCallback } from "react"
 import { BackroomsEngine, type EngineSettings, type HudState, type RunStats } from "@/lib/backrooms/engine"
 import { saveStore, type SaveData } from "@/lib/backrooms/save"
+import type { Difficulty } from "@/lib/backrooms/difficulty"
 import { Hud } from "./hud"
 import { TouchControls } from "./touch-controls"
 import { PauseOverlay } from "./pause-overlay"
@@ -12,13 +13,15 @@ interface GameCanvasProps {
   settings: EngineSettings
   /** resume from this save; null starts a fresh run */
   initialSave: SaveData | null
+  /** used for new runs; a save carries its own */
+  difficulty: Difficulty
   onExit: (stats: RunStats) => void
   onDeath: (stats: RunStats) => void
   onQuit: () => void
   onOpenSettings: () => void
 }
 
-export function GameCanvas({ settings, initialSave, onExit, onDeath, onQuit, onOpenSettings }: GameCanvasProps) {
+export function GameCanvas({ settings, initialSave, difficulty, onExit, onDeath, onQuit, onOpenSettings }: GameCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const engineRef = useRef<BackroomsEngine | null>(null)
   const [locked, setLocked] = useState(false)
@@ -73,6 +76,7 @@ export function GameCanvas({ settings, initialSave, onExit, onDeath, onQuit, onO
         },
       },
       initialSave,
+      difficulty,
     )
     engineRef.current = engine
     if (process.env.NODE_ENV === "development") {

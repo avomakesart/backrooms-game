@@ -2,6 +2,8 @@
 // lives is behind `SaveStore`, so swapping localStorage for a remote DB later
 // only means adding another implementation (likely async — see note below).
 
+import { isDifficulty, type Difficulty } from "./difficulty"
+
 export const SAVE_VERSION = 1
 
 export type SavePhase = "explore" | "boss" | "final"
@@ -22,6 +24,7 @@ export interface SaveData {
   distance: number
   /** keys of consumed pickups (almond water) */
   pickups: string[]
+  difficulty: Difficulty
 }
 
 export interface SaveStore {
@@ -66,6 +69,8 @@ export function parseSave(raw: unknown): SaveData | null {
     time: isFiniteNum(d.time) ? d.time : 0,
     distance: isFiniteNum(d.distance) ? d.distance : 0,
     // optional: saves from before pickups existed simply have none consumed
+    // saves from before difficulty existed were Normal
+    difficulty: isDifficulty(d.difficulty) ? d.difficulty : "normal",
     pickups: Array.isArray(d.pickups) ? d.pickups.filter((k): k is string => typeof k === "string").slice(0, 5000) : [],
   }
 }

@@ -11,6 +11,8 @@ import { CELL, WALL_HEIGHT, getCell, isWall, worldToCell, cellToWorld, clearMaze
 import { hash2, makeRng, setWorldSeed } from "./rng"
 import { SAVE_VERSION, type SaveData } from "./save"
 import { PropFactory, clearPropCache, getCellProps } from "./props"
+import { DIFFICULTIES, type Difficulty, type DifficultyParams } from "./difficulty"
+import type { VoiceLine } from "./voices"
 import { lineOfSight, pickReachableCell } from "./nav"
 import { Boss, Grin, Howler, StretchedMan, type BossContext, type BossHud } from "./bosses"
 
@@ -200,6 +202,10 @@ export class BackroomsEngine {
 
   private bossCtx: BossContext
   private seed: number
+  private difficulty: Difficulty
+  private diff: DifficultyParams
+  private velocity = new THREE.Vector3()
+  private facing = new THREE.Vector3(0, 0, -1)
   private props: PropFactory
   /** almond water already drunk — persisted so it doesn't respawn */
   private collected = new Set<string>()
@@ -211,7 +217,10 @@ export class BackroomsEngine {
     settings: EngineSettings,
     callbacks: EngineCallbacks,
     save: SaveData | null = null,
+    difficulty: Difficulty = "normal",
   ) {
+    this.difficulty = save ? save.difficulty : difficulty
+    this.diff = DIFFICULTIES[this.difficulty]
     // the maze is a pure function of the seed, so it must be set before anything is built
     this.seed = save ? save.seed : (Math.random() * 2 ** 31) | 0
     setWorldSeed(this.seed)
@@ -646,6 +655,9 @@ export class BackroomsEngine {
       for (let lx = 0; lx < CHUNK; lx++) {
         for (const spec of getCellProps(startX + lx, startY + ly)) {
           if (spec.kind === "almond" && this.collected.has(spec.key)) continue
+          // fewer bottles on harder difficulties (deterministic per bottle)
+          if (spec.kind === "almond" && hash2(Math.round(spec.x * 10), Math.round(spec.z * 10), 4242) > this.diff.almondChance)
+            continue
           const obj = this.props.build(spec)
           if (!obj) continue
           group.add(obj)
@@ -835,7 +847,24 @@ export class BackroomsEngine {
       setDarkness: (v) => (this.darkness = v),
       setStatic: (v) => this.audio.setStatic(v),
       event: (l) => this.callbacks.onEvent?.(l),
+      diff: this.diff,
+      velocity: this.velocity,
+      facing: this.facing,
+      exit: () => (this.exitMesh ? this.exitPos : null),
+      voice: (lines, from) => this.speak(lines, from),
     }
+  }
+
+  // ---------- voices ----------
+  /** Play one of `lines` as if it came from `from` (panned + muffled by distance). */
+  private speak(lines: VoiceLine[], from: THREE.Vector3) {
+    const dx = from.x - this.pos.x
+    const dz = from.z - this.pos.z
+    const d = Math.hypot(dx, dz) || 1
+    // camera right on XZ is (cos yaw, -sin yaw)
+    const pan = (dx * Math.cos(this.yaw) - dz * Math.sin(this.yaw)) / d
+    const id = lines[Math.floor(this.rng() * lines.length)]
+    void this.audio.voice(id, pan, d)
   }
 
   // ---------- health ----------
@@ -843,7 +872,7 @@ export class BackroomsEngine {
     if (this.dead) return
     const continuous = amount < 5 // per-frame drain (staring) ignores i-frames
     if (!continuous && this.invuln > 0) return
-    this.health = Math.max(0, this.health - amount)
+    this.health = Math.max(0, this.health - amount * this.diff.damage)
     this.sinceHit = 0
     if (!continuous) {
       this.invuln = 1.3
@@ -894,6 +923,7 @@ export class BackroomsEngine {
     this.stareTimer = 0
     this.losBrokenTimer = 0
     this.callbacks.onEvent?.("a figure")
+    this.speak(["hello", "are_you_there", "help_me"], spot)
     this.audio.distantFootstep()
   }
 
@@ -946,9 +976,11 @@ export class BackroomsEngine {
       if (this.stareTimer > 2.6 || dist < 6) {
         this.entityState = "chase"
         this.callbacks.onChaseChange?.(true)
+        this.speak(["come_back", "i_see_you"], this.entityPos)
         this.audio.thump()
       }
       if (this.rng() < dt * 0.15) this.audio.whisper()
+      if (this.rng() < dt * 0.06) this.speak(["hello", "help_me", "whisper"], this.entityPos)
     } else {
       const next = this.entityPos.clone().addScaledVector(toPlayer, dt * 4.2)
       const c = worldToCell(next.x, next.z)
@@ -990,7 +1022,7 @@ export class BackroomsEngine {
         chunk.group.remove(p.obj)
         chunk.pickups.splice(i, 1)
         this.collected.add(p.key)
-        this.health = Math.min(100, this.health + 25)
+        this.health = Math.min(100, this.health + this.diff.almondHeal)
         this.audio.drink()
         this.callbacks.onEvent?.("almond water")
       }
@@ -1240,6 +1272,11 @@ export class BackroomsEngine {
         this.globalFlicker = 0.9
         this.glitchTarget = Math.max(this.glitchTarget, 0.5)
         this.audio.flickerPop()
+      } else if (r < 0.33) {
+        // a voice with nobody behind it
+        const a = this.rng() * Math.PI * 2
+        const from = this.tmpV.set(this.pos.x + Math.cos(a) * 25, 0, this.pos.z + Math.sin(a) * 25)
+        this.speak(["are_you_there", "whisper", "hello"], from)
       } else if (r < 0.45) {
         this.audio.whisper()
       } else if (r < 0.6) {
@@ -1302,22 +1339,24 @@ export class BackroomsEngine {
     if (!this.circleBlocked(this.pos.x, nz)) this.pos.z = nz
     this.feet.set(this.pos.x, 0, this.pos.z)
     this.totalDistance += Math.hypot(dx, dz)
+    if (dt > 0) this.velocity.set(dx / dt, 0, dz / dt)
+    this.facing.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw))
 
     // health regen when left alone for a while
     this.invuln = Math.max(0, this.invuln - dt)
     this.sinceHit += dt
-    if (this.sinceHit > 6 && !this.dead) this.health = Math.min(100, this.health + dt * 4)
+    if (this.sinceHit > 6 && !this.dead) this.health = Math.min(100, this.health + dt * this.diff.regen)
 
     // flashlight battery
     if (this.flashlightOn) {
-      this.battery = Math.max(0, this.battery - dt / 75)
+      this.battery = Math.max(0, this.battery - (dt / 75) * this.diff.batteryDrain)
       if (this.battery <= 0) {
         this.flashlightOn = false
         this.audio.flickerPop()
         this.callbacks.onEvent?.("battery dead")
       }
     } else {
-      this.battery = Math.min(1, this.battery + dt / 28)
+      this.battery = Math.min(1, this.battery + (dt / 28) * this.diff.batteryRecharge)
     }
     // dying batteries stutter
     const lowFlicker = this.battery < 0.15 && Math.sin(this.playTime * 30) > 0.6 ? 0.2 : 1
@@ -1418,6 +1457,7 @@ export class BackroomsEngine {
       tape: this.tape ? { x: this.tapePos.x, z: this.tapePos.z } : null,
       exit: this.exitMesh ? { x: this.exitPos.x, z: this.exitPos.z } : null,
       pickups: [...this.collected],
+      difficulty: this.difficulty,
       time: this.playTime,
       distance: this.totalDistance,
     }
