@@ -1,22 +1,24 @@
 "use client"
 
 interface PauseOverlayProps {
+  /** first time in: show a "begin" prompt rather than a pause menu */
+  starting?: boolean
   onResume: () => void
   onSettings: () => void
   onQuit: () => void
 }
 
-export function PauseOverlay({ onResume, onSettings, onQuit }: PauseOverlayProps) {
+export function PauseOverlay({ starting, onResume, onSettings, onQuit }: PauseOverlayProps) {
   return (
     <div className="crt absolute inset-0 z-40 flex flex-col items-center justify-center bg-black/85 backdrop-blur-sm">
       <div className="flex flex-col items-center gap-8 px-6 text-center">
-        <p className="font-mono text-xs uppercase tracking-[0.4em] text-amber-100/40">paused</p>
+        <p className="font-mono text-xs uppercase tracking-[0.4em] text-amber-100/40">{starting ? "tape loaded" : "paused"}</p>
         <h2 className="vhs-text font-mono text-2xl font-semibold tracking-widest text-amber-100/80 sm:text-3xl">
-          STILL HERE
+          {starting ? "PRESS PLAY" : "STILL HERE"}
         </h2>
         <div className="flex flex-col gap-3">
           <MenuButton onClick={onResume} primary>
-            Click to look around
+            {starting ? "Click to begin" : "Click to look around"}
           </MenuButton>
           <MenuButton onClick={onSettings}>Settings</MenuButton>
           <MenuButton onClick={onQuit}>Leave</MenuButton>

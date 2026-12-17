@@ -6,6 +6,7 @@ import { saveStore, type SaveData } from "@/lib/backrooms/save"
 import { Hud } from "./hud"
 import { TouchControls } from "./touch-controls"
 import { PauseOverlay } from "./pause-overlay"
+import { isTouchDevice, lockRecentlyRequested } from "./pointer-lock"
 
 interface GameCanvasProps {
   settings: EngineSettings
@@ -21,6 +22,9 @@ export function GameCanvas({ settings, initialSave, onExit, onDeath, onQuit, onO
   const containerRef = useRef<HTMLDivElement>(null)
   const engineRef = useRef<BackroomsEngine | null>(null)
   const [locked, setLocked] = useState(false)
+  // true while a lock requested by the Start/Continue click is still settling — avoids flashing the overlay
+  const [awaitingLock, setAwaitingLock] = useState(() => lockRecentlyRequested())
+  const [started, setStarted] = useState(false)
   const [isTouch, setIsTouch] = useState(false)
   const [hud, setHud] = useState<HudState | null>(null)
   const [chasing, setChasing] = useState(false)
@@ -37,7 +41,7 @@ export function GameCanvas({ settings, initialSave, onExit, onDeath, onQuit, onO
 
   useEffect(() => {
     if (!containerRef.current) return
-    const touch = typeof window !== "undefined" && ("ontouchstart" in window || navigator.maxTouchPoints > 0)
+    const touch = isTouchDevice()
     setIsTouch(touch)
 
     const engine = new BackroomsEngine(
@@ -116,8 +120,13 @@ export function GameCanvas({ settings, initialSave, onExit, onDeath, onQuit, onO
     if (isTouch) return
     const onMove = (e: MouseEvent) => engineRef.current?.onMouseMove(e)
     const onLockChange = () => {
-      const isLocked = document.pointerLockElement === containerRef.current
+      // the lock may be held by the page root (requested from the Start click) or by the canvas
+      const isLocked = document.pointerLockElement !== null
       setLocked(isLocked)
+      if (isLocked) {
+        setStarted(true)
+        setAwaitingLock(false)
+      }
       engineRef.current?.setPaused(!isLocked)
       if (isLocked) {
         document.addEventListener("mousemove", onMove)
@@ -127,7 +136,12 @@ export function GameCanvas({ settings, initialSave, onExit, onDeath, onQuit, onO
       }
     }
     document.addEventListener("pointerlockchange", onLockChange)
+    // the lock may already be active by the time we mount
+    onLockChange()
+    // if it was denied or never arrives, fall back to the click-to-begin overlay
+    const fallback = setTimeout(() => setAwaitingLock(false), 1500)
     return () => {
+      clearTimeout(fallback)
       document.removeEventListener("pointerlockchange", onLockChange)
       document.removeEventListener("mousemove", onMove)
     }
@@ -166,7 +180,9 @@ export function GameCanvas({ settings, initialSave, onExit, onDeath, onQuit, onO
         />
       )}
 
-      {!isTouch && !locked && <PauseOverlay onResume={requestLock} onSettings={onOpenSettings} onQuit={onQuit} />}
+      {!isTouch && !locked && !awaitingLock && (
+        <PauseOverlay starting={!started} onResume={requestLock} onSettings={onOpenSettings} onQuit={onQuit} />
+      )}
     </div>
   )
 }

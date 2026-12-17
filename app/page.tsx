@@ -8,6 +8,7 @@ import { TitleScreen } from "@/components/game/title-screen"
 import { SettingsScreen } from "@/components/game/settings-screen"
 import { EndingScreen } from "@/components/game/ending-screen"
 import { DeathScreen } from "@/components/game/death-screen"
+import { requestGameLock } from "@/components/game/pointer-lock"
 
 // engine touches window/WebGL — load client-only
 const GameCanvas = dynamic(() => import("@/components/game/game-canvas").then((m) => m.GameCanvas), {
@@ -47,6 +48,8 @@ export default function Page() {
   }, [refreshSave])
 
   const launch = useCallback((save: SaveData | null) => {
+    // must run inside the click that started the run — see pointer-lock.ts
+    requestGameLock()
     setInitialSave(save)
     setRunId((n) => n + 1)
     setScreen("game")
