@@ -21,6 +21,7 @@ import {
 } from "./maze"
 import { LEVELS, type LevelDef } from "./levels"
 import { CHANNELS, TV_COUNT, drawBroadcast, layoutTvs, tvTargets, type TvState } from "./tv"
+import { PEOPLE, drawTapeFrame, newStory, tapeDuration, type StoryState } from "./story"
 import { hash2, makeRng, setWorldSeed } from "./rng"
 import { SAVE_VERSION, type SaveData } from "./save"
 import { PropFactory, clearPropCache, getCellProps } from "./props"
@@ -35,7 +36,7 @@ import {
   type ExitCode,
   type PuzzleState,
 } from "./puzzle"
-import { lineOfSight, pickReachableCell } from "./nav"
+import { distanceField, lineOfSight, pickReachableCell } from "./nav"
 import { Boss, Grin, Howler, Mimic, StretchedMan, type BossContext, type BossHud } from "./bosses"
 
 export type Quality = "low" | "medium" | "high"
@@ -54,6 +55,7 @@ export interface RunStats {
   tapes: number
   level: LevelId
   difficulty: Difficulty
+  story: StoryState
 }
 
 export interface HudState {
@@ -77,6 +79,11 @@ export interface HudState {
   levelName: string
   collectible: string
   clock: string
+  /** second compass: the VCR while you carry unwatched tapes, or a cell whose code you know */
+  secondary: { label: string; distance: number; angle: number } | null
+  notebook: { name: string; code: string | null; rescued: boolean }[]
+  /** a tape is playing and you're close enough to watch */
+  video: { tape: number } | null
 }
 
 export type KeypadStatus = "idle" | "wrong" | "ok"
@@ -255,7 +262,8 @@ export class BackroomsEngine {
     null
   private bossDarkness = 0
   private prompt: string | null = null
-  private keypad = { open: false, entry: "", status: "idle" as KeypadStatus, timer: 0 }
+  /** target: -1 = the exit door, otherwise a Level 1 holding cell */
+  private keypad = { open: false, entry: "", status: "idle" as KeypadStatus, timer: 0, target: -1 }
   private exitDoor: THREE.Object3D | null = null
   private exitLight: THREE.PointLight | null = null
   private keypadLed: THREE.MeshBasicMaterial | null = null
@@ -284,6 +292,34 @@ export class BackroomsEngine {
   /** spare battery pack from the broadcast: the flashlight lasts twice as long */
   private batteryBonus = false
   private tapeStaticLevel = 0
+  // the people on the tapes
+  private story: StoryState = newStory(0)
+  private vcr: {
+    x: number
+    z: number
+    ctx: CanvasRenderingContext2D
+    canvas: HTMLCanvasElement
+    tex: THREE.CanvasTexture
+    clockMat: THREE.MeshBasicMaterial
+    playing: number
+    t: number
+    scene: number
+    drawTimer: number
+    shown: number
+  } | null = null
+  private holding: { x: number; z: number; rot: number }[] | null = null
+  private cells: {
+    x: number
+    z: number
+    rot: number
+    hinge: THREE.Object3D
+    led: THREE.MeshBasicMaterial
+    inside: THREE.MeshBasicMaterial
+    person: THREE.Object3D
+    light: THREE.PointLight
+    open: number
+    leave: number
+  }[] = []
   // liminal touches
   /** camcorder clock drift — time skips push it backwards */
   private clockOffset = 0
@@ -305,7 +341,7 @@ export class BackroomsEngine {
     difficulty: Difficulty = "normal",
     level: LevelId = 0,
     /** time/distance carried over from the previous level */
-    carry: { time: number; distance: number } | null = null,
+    carry: { time: number; distance: number; story?: StoryState } | null = null,
   ) {
     this.level = save ? save.level : level
     this.levelDef = LEVELS[this.level]
@@ -321,6 +357,8 @@ export class BackroomsEngine {
     // the maze is a pure function of the seed, so it must be set before anything is built
     this.seed = save ? save.seed : (Math.random() * 2 ** 31) | 0
     this.code = makeCode(this.seed)
+    // the story starts with the run; later levels inherit it (a save carries its own, see restore)
+    this.story = carry?.story ? structuredClone(carry.story) : newStory(this.seed)
     this.objective = this.levelDef.objective
     setWorldSeed(this.seed)
     clearMazeCache()
@@ -358,10 +396,17 @@ export class BackroomsEngine {
     this.buildPuzzleMeshes()
     this.tvTargets = tvTargets(this.seed)
     if (!this.tv && this.level === 0)
-      this.tv = layoutTvs(worldToCell(this.pos.x, this.pos.z), 5, 9, this.tvTargets, this.rng)
+      // somewhere lit: never inside the fuse box's blackout
+      this.tv =
+        layoutTvs(worldToCell(this.pos.x, this.pos.z), 5, 10, this.tvTargets, this.rng, (x, z) =>
+          this.puzzle ? Math.hypot(x - this.puzzle.box.x, z - this.puzzle.box.z) < ZONE_RADIUS + 6 : false,
+        ) ?? layoutTvs(worldToCell(this.pos.x, this.pos.z), 4, 12, this.tvTargets, this.rng)
     this.batteryBonus = !!this.tv?.solved
     this.scene.add(this.tvGroup)
     this.buildTvMeshes()
+    this.buildVcr()
+    if (this.level === 1 && !this.holding) this.holding = this.layoutHolding()
+    this.buildHoldingCells()
 
     window.addEventListener("resize", this.handleResize)
   }
@@ -1091,6 +1136,11 @@ export class BackroomsEngine {
   // ---------- collision ----------
   private circleBlocked(x: number, z: number): boolean {
     const r = this.radius
+    // holding cells are solid concrete
+    for (const c of this.cells) {
+      const rr = 1.3 + r
+      if ((x - c.x) ** 2 + (z - c.z) ** 2 < rr * rr) return true
+    }
     // a locked exit is solid
     if (this.exitMesh && !this.exitUnlocked()) {
       const rr = (this.level === 1 ? 1.25 : 0.75) + r
@@ -1227,6 +1277,7 @@ export class BackroomsEngine {
       tapes: this.tapes,
       level: this.level,
       difficulty: this.difficulty,
+      story: structuredClone(this.story),
     }
   }
 
@@ -2060,6 +2111,23 @@ export class BackroomsEngine {
       this.closeKeypad()
       return
     }
+    if (this.nearVcr() && this.vcr!.playing < 0 && this.nextUnwatched() >= 0) {
+      this.insertTape()
+      return
+    }
+    if (this.level === 1) {
+      const ci = this.nearestCell()
+      if (ci >= 0) {
+        if (this.tapes === 0) {
+          this.audio.buzzer()
+          this.callbacks.onEvent?.("the reader wants a keycard")
+        } else {
+          this.keypad = { open: true, entry: "", status: "idle", timer: 0, target: ci }
+          this.audio.keyBeep()
+        }
+        return
+      }
+    }
     const tvi = this.nearestTv()
     if (tvi >= 0) {
       this.tuneTv(tvi)
@@ -2079,7 +2147,7 @@ export class BackroomsEngine {
       return
     }
     if (this.exitMesh && !this.exitUnlocked() && this.nearExit(2.3)) {
-      this.keypad = { open: true, entry: "", status: "idle", timer: 0 }
+      this.keypad = { open: true, entry: "", status: "idle", timer: 0, target: -1 }
       this.audio.keyBeep()
     }
   }
@@ -2106,6 +2174,21 @@ export class BackroomsEngine {
 
   private submitCode() {
     const k = this.keypad
+    if (k.target >= 0) {
+      if (k.entry === this.story.codes[k.target]) {
+        k.status = "ok"
+        k.timer = 1.1
+        this.rescue(k.target)
+      } else {
+        k.status = "wrong"
+        k.timer = 0.9
+        this.audio.buzzer()
+        this.glitchTarget = Math.max(this.glitchTarget, 0.6)
+        if (this.diff.wrongCode !== "none" && this.boss instanceof Mimic) this.boss.alert()
+        if (this.diff.wrongCode === "hurt") this.damage(15, this.pos)
+      }
+      return
+    }
     if (k.entry === this.code.digits.join("")) {
       k.status = "ok"
       k.timer = 1.1
@@ -2129,9 +2212,21 @@ export class BackroomsEngine {
   private updatePuzzle(dt: number, t: number) {
     const p = this.puzzle
     this.prompt = null
+    // keypad result timers (exit door and holding cells alike)
+    const kp = this.keypad
+    if (kp.open && kp.status !== "idle") {
+      kp.timer -= dt
+      if (kp.timer <= 0) {
+        if (kp.status === "ok") kp.open = false
+        kp.status = "idle"
+        kp.entry = ""
+      }
+    }
     if (this.level === 1) {
       this.updateElevator(dt)
-      if (this.elevator?.state === "idle" && this.nearExit(2.8)) this.prompt = "call elevator"
+      const ci = this.nearestCell()
+      if (ci >= 0 && !this.keypad.open) this.prompt = this.tapes === 0 ? `holding ${ci + 1} · needs a keycard` : `holding ${ci + 1} · swipe card`
+      else if (this.elevator?.state === "idle" && this.nearExit(2.8)) this.prompt = "call elevator"
       return
     }
     if (!p) return
@@ -2152,16 +2247,7 @@ export class BackroomsEngine {
       }
     })
 
-    // keypad result timers
     const k = this.keypad
-    if (k.open && k.status !== "idle") {
-      k.timer -= dt
-      if (k.timer <= 0) {
-        if (k.status === "ok") k.open = false
-        k.status = "idle"
-        k.entry = ""
-      }
-    }
 
     // door swings open once unlocked
     if (this.exitDoor) {
@@ -2347,6 +2433,8 @@ export class BackroomsEngine {
         this.tvDrawTimer = 1 / 15
         this.drawTvScreens(1 / 15)
       }
+      const pending = this.nextUnwatched()
+      if (this.nearVcr() && this.vcr!.playing < 0 && pending >= 0) this.prompt = `insert tape ${pending + 1}`
       const i = this.nearestTv()
       if (i >= 0 && !this.prompt) this.prompt = `change channel · CH ${String(tv.channels[i]).padStart(2, "0")}`
     }
@@ -2405,6 +2493,348 @@ export class BackroomsEngine {
       }
       s.tex.needsUpdate = true
     }
+  }
+
+  // ---------- the tapes' story: VCR (Level 0) and holding cells (Level 1) ----------
+
+  /** next collected tape that hasn't been watched yet, or -1 */
+  private nextUnwatched() {
+    if (this.level !== 0) return -1
+    for (let i = 0; i < Math.min(this.tapes, PEOPLE.length); i++) if (!this.story.watched[i]) return i
+    return -1
+  }
+
+  private buildVcr() {
+    const tv = this.tv
+    if (!tv || this.level !== 0) return
+    // the station sits to the right of the TV bench, along the same wall
+    const off = 2.4
+    const x = tv.x + tv.nz * off
+    const z = tv.z - tv.nx * off
+    const g = new THREE.Group()
+    g.position.set(x, 0, z)
+    g.rotation.y = Math.atan2(tv.nx, tv.nz) - 0.25
+    const metal = new THREE.MeshStandardMaterial({ color: 0x3a3c3e, roughness: 0.4, metalness: 0.7 })
+    // AV cart
+    for (const y of [0.15, 0.62]) {
+      const shelf = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.04, 0.6), metal)
+      shelf.position.y = y
+      g.add(shelf)
+    }
+    for (const [lx, lz] of [
+      [-0.44, -0.27],
+      [0.44, -0.27],
+      [-0.44, 0.27],
+      [0.44, 0.27],
+    ]) {
+      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.64, 0.03), metal)
+      leg.position.set(lx, 0.32, lz)
+      g.add(leg)
+    }
+    // VCR deck with a blinking 12:00
+    const deck = new THREE.Mesh(
+      new THREE.BoxGeometry(0.46, 0.09, 0.34),
+      new THREE.MeshStandardMaterial({ color: 0x151515, roughness: 0.5 }),
+    )
+    deck.position.set(0, 0.215, 0)
+    g.add(deck)
+    const clockMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.2, 2.2, 0.6), toneMapped: false })
+    const clock = new THREE.Mesh(new THREE.PlaneGeometry(0.08, 0.025), clockMat)
+    clock.position.set(0.14, 0.22, 0.171)
+    g.add(clock)
+    const slot = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.2, 0.025),
+      new THREE.MeshBasicMaterial({ color: 0x050505 }),
+    )
+    slot.position.set(-0.08, 0.22, 0.171)
+    g.add(slot)
+    // the big TV
+    const body = new THREE.Mesh(
+      new THREE.BoxGeometry(0.82, 0.64, 0.62),
+      new THREE.MeshStandardMaterial({ color: 0x2b2924, roughness: 0.6 }),
+    )
+    body.position.set(0, 0.96, -0.02)
+    g.add(body)
+    const sc = this.canvas(320, 240)
+    const tex = new THREE.CanvasTexture(sc.c)
+    tex.colorSpace = THREE.SRGBColorSpace
+    const screen = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.66, 0.495),
+      new THREE.MeshBasicMaterial({ map: tex, color: new THREE.Color(1.5, 1.5, 1.6), toneMapped: false }),
+    )
+    screen.position.set(0, 0.96, 0.292)
+    g.add(screen)
+    this.tvGroup.add(g)
+    this.vcr = { x, z, ctx: sc.ctx, canvas: sc.c, tex, clockMat, playing: -1, t: 0, scene: -1, drawTimer: 0, shown: -1 }
+    this.drawVcrIdle()
+  }
+
+  private drawVcrIdle() {
+    const v = this.vcr
+    if (!v) return
+    const ctx = v.ctx
+    // blue input screen, like every VCR ever
+    ctx.fillStyle = "#0b1ea8"
+    ctx.fillRect(0, 0, 320, 240)
+    ctx.fillStyle = "#e8ecff"
+    ctx.font = "bold 16px monospace"
+    ctx.fillText("VIDEO 1", 16, 28)
+    ctx.textAlign = "center"
+    const pending = this.nextUnwatched()
+    ctx.fillText(pending >= 0 ? "INSERT TAPE" : this.tapes > 0 ? "NO TAPE" : "NO SIGNAL", 160, 130)
+    ctx.textAlign = "left"
+    v.tex.needsUpdate = true
+  }
+
+  private nearVcr() {
+    return !!this.vcr && Math.hypot(this.pos.x - this.vcr.x, this.pos.z - this.vcr.z) < 1.9
+  }
+
+  private insertTape() {
+    const v = this.vcr
+    const i = this.nextUnwatched()
+    if (!v || i < 0 || v.playing >= 0) return
+    v.playing = i
+    v.t = 0
+    v.scene = -1
+    this.audio.tapePickup()
+    this.callbacks.onEvent?.(`playing tape ${i + 1}`)
+  }
+
+  private updateVcr(dt: number, t: number) {
+    const v = this.vcr
+    if (!v) return
+    v.clockMat.color.setRGB(0.2, Math.sin(t * 4) > 0 ? 2.2 : 0.3, 0.6)
+    if (v.playing < 0) return
+    const i = v.playing
+    v.t += dt
+    const dur = tapeDuration(i)
+    // speech for each captioned scene, through a small TV speaker
+    let acc = 0
+    PEOPLE[i].scenes.forEach((s, k) => {
+      if (v.t >= acc && v.t < acc + s.dur && v.scene !== k) {
+        v.scene = k
+        const near = Math.hypot(this.pos.x - v.x, this.pos.z - v.z)
+        if (s.caption && s.kind !== "static" && near < 25) this.audio.tapeVoice(s.dur * 0.85, near)
+        if (s.kind === "static" && near < 25) this.audio.flickerPop()
+      }
+      acc += s.dur
+    })
+    v.drawTimer -= dt
+    if (v.drawTimer <= 0) {
+      v.drawTimer = 1 / 20
+      drawTapeFrame(v.ctx, 320, 240, i, Math.min(v.t, dur - 0.01), this.story.codes[i])
+      v.tex.needsUpdate = true
+    }
+    if (v.t >= dur) {
+      v.playing = -1
+      v.shown = i
+      this.story.watched[i] = true
+      this.callbacks.onEvent?.(`${PEOPLE[i].name}'s code noted · ${this.story.codes[i]}`)
+      this.emitSave()
+    }
+  }
+
+  /** for the HUD's big playback window */
+  getVideoCanvas() {
+    return this.vcr?.canvas ?? null
+  }
+
+  // ---- Level 1 holding cells ----
+  private layoutHolding(): { x: number; z: number; rot: number }[] {
+    const origin = worldToCell(this.pos.x, this.pos.z)
+    const field = distanceField(origin, 14)
+    const cands: { cx: number; cy: number }[] = []
+    for (const [k, d] of field) {
+      if (d < 5 || d > 12) continue
+      const [cx, cy] = k.split(",").map(Number)
+      // keep cell + its 4 neighbours open so the booth never seals a corridor
+      if ([[1, 0], [-1, 0], [0, 1], [0, -1]].every(([dx, dy]) => !isWall(cx + dx, cy + dy))) cands.push({ cx, cy })
+    }
+    const chosen: { cx: number; cy: number }[] = []
+    for (let n = 0; n < 400 && chosen.length < PEOPLE.length && cands.length; n++) {
+      const c = cands[Math.floor(this.rng() * cands.length)]
+      if (chosen.every((o) => Math.abs(o.cx - c.cx) + Math.abs(o.cy - c.cy) >= 5)) chosen.push(c)
+    }
+    return chosen.map((c) => {
+      const w = cellToWorld(c.cx, c.cy)
+      return { x: w.x, z: w.z, rot: Math.atan2(this.pos.x - w.x, this.pos.z - w.z) }
+    })
+  }
+
+  private buildHoldingCells() {
+    this.cells = []
+    const spots = this.holding
+    if (!spots) return
+    spots.forEach((h, i) => {
+      const g = new THREE.Group()
+      g.position.set(h.x, 0, h.z)
+      g.rotation.y = h.rot
+      const concrete = new THREE.MeshStandardMaterial({ color: 0x6c6c68, roughness: 0.95 })
+      const booth = new THREE.Mesh(new THREE.BoxGeometry(2.2, WALL_HEIGHT, 2.2), concrete)
+      booth.position.y = WALL_HEIGHT / 2
+      g.add(booth)
+      // stencil over the door
+      const sign = this.canvas(256, 64)
+      sign.ctx.fillStyle = "rgba(20,20,20,0.8)"
+      sign.ctx.font = "bold 34px monospace"
+      sign.ctx.textAlign = "center"
+      sign.ctx.fillText(`HOLDING ${i + 1}`, 128, 44)
+      const signTex = new THREE.CanvasTexture(sign.c)
+      signTex.colorSpace = THREE.SRGBColorSpace
+      const signMesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(1.0, 0.25),
+        new THREE.MeshStandardMaterial({ map: signTex, transparent: true, depthWrite: false }),
+      )
+      signMesh.position.set(0, 2.35, 1.102)
+      g.add(signMesh)
+      // dark doorway behind the door, lit once it's open
+      const inside = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.02, 0.02, 0.02) })
+      const opening = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 2.05), inside)
+      opening.position.set(0, 1.03, 1.101)
+      g.add(opening)
+      const hinge = new THREE.Group()
+      hinge.position.set(-0.45, 0, 1.13)
+      const door = new THREE.Mesh(
+        new THREE.BoxGeometry(0.9, 2.05, 0.05),
+        new THREE.MeshStandardMaterial({ color: 0x5d6062, roughness: 0.45, metalness: 0.7 }),
+      )
+      door.position.set(0.45, 1.03, 0)
+      hinge.add(door)
+      const window = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.22, 0.16),
+        new THREE.MeshBasicMaterial({ color: 0x0c0d0e }),
+      )
+      window.position.set(0.45, 1.6, 0.027)
+      hinge.add(window)
+      g.add(hinge)
+      // card reader + keypad
+      const panel = new THREE.Mesh(
+        new THREE.BoxGeometry(0.16, 0.26, 0.05),
+        new THREE.MeshStandardMaterial({ color: 0x1a1a1a, roughness: 0.6 }),
+      )
+      panel.position.set(0.7, 1.25, 1.12)
+      g.add(panel)
+      const led = new THREE.MeshBasicMaterial({ color: new THREE.Color(3, 0.1, 0.05), toneMapped: false })
+      const ledMesh = new THREE.Mesh(new THREE.SphereGeometry(0.014, 8, 8), led)
+      ledMesh.position.set(0.7, 1.35, 1.15)
+      g.add(ledMesh)
+      // the person, waiting in the dark
+      const person = this.makePerson(i)
+      person.position.set(0, 0, 0.6)
+      person.visible = false
+      g.add(person)
+      const light = new THREE.PointLight(0xffe2b0, 0, 5, 1.8)
+      light.position.set(0, 2, 0.4)
+      g.add(light)
+      this.tvGroup.add(g)
+      const rescued = this.story.rescued[i]
+      this.cells.push({ x: h.x, z: h.z, rot: h.rot, hinge, led, inside, person, light, open: rescued ? 1 : 0, leave: rescued ? 99 : -1 })
+      if (rescued) led.color.setRGB(0.1, 3, 0.4)
+    })
+  }
+
+  private makePerson(i: number) {
+    const look = PEOPLE[i].look
+    const g = new THREE.Group()
+    const shirt = new THREE.MeshStandardMaterial({ color: look.shirt, roughness: 0.9 })
+    const skin = new THREE.MeshStandardMaterial({ color: look.skin, roughness: 0.7 })
+    const pants = new THREE.MeshStandardMaterial({ color: 0x2a2a2e, roughness: 0.9 })
+    const hair = new THREE.MeshStandardMaterial({ color: look.hair, roughness: 0.9 })
+    for (const x of [-0.1, 0.1]) {
+      const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.07, 0.7, 3, 6), pants)
+      leg.position.set(x, 0.45, 0)
+      g.add(leg)
+    }
+    const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.17, 0.45, 4, 8), shirt)
+    torso.position.y = 1.15
+    torso.scale.set(1.1, 1, 0.7)
+    g.add(torso)
+    for (const x of [-0.25, 0.25]) {
+      const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.05, 0.55, 3, 6), shirt)
+      arm.position.set(x, 1.1, 0)
+      g.add(arm)
+    }
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.12, 12, 10), skin)
+    head.position.y = 1.58
+    head.scale.set(0.9, 1.1, 0.95)
+    g.add(head)
+    const cap = new THREE.Mesh(new THREE.SphereGeometry(0.125, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2), hair)
+    cap.position.y = 1.6
+    g.add(cap)
+    return g
+  }
+
+  private nearestCell() {
+    let best = -1
+    let bestD = 1.9
+    this.cells.forEach((c, i) => {
+      if (this.story.rescued[i]) return
+      // the door is on the booth's +z face
+      const dx = c.x + Math.sin(c.rot) * 1.2
+      const dz = c.z + Math.cos(c.rot) * 1.2
+      const d = Math.hypot(this.pos.x - dx, this.pos.z - dz)
+      if (d < bestD) {
+        bestD = d
+        best = i
+      }
+    })
+    return best
+  }
+
+  private rescue(i: number) {
+    this.story.rescued[i] = true
+    const c = this.cells[i]
+    c.led.color.setRGB(0.1, 3, 0.4)
+    c.leave = 0
+    this.audio.unlock()
+    this.callbacks.onEvent?.(`${PEOPLE[i].name}: "you watched it... thank you. I'll find the elevator."`)
+    // the door clanging open carries
+    if (this.boss instanceof Mimic) this.boss.alert()
+    this.emitSave()
+  }
+
+  private updateCells(dt: number) {
+    for (const c of this.cells) {
+      if (c.leave < 0) continue
+      c.open = Math.min(1, c.open + dt * 1.5)
+      c.hinge.rotation.y = -c.open * 1.8
+      c.inside.color.setRGB(0.5 * c.open, 0.45 * c.open, 0.35 * c.open)
+      c.light.intensity = c.open * 4
+      c.leave += dt
+      // they step into the doorway, then they're gone — off to the elevator
+      c.person.visible = c.leave > 0.4 && c.leave < 3.2
+      c.person.position.z = 0.6 + Math.min(1, c.leave / 2) * 0.6
+    }
+  }
+
+  private secondaryTarget(): HudState["secondary"] {
+    const angleTo = (x: number, z: number) => {
+      const dx = x - this.pos.x
+      const dz = z - this.pos.z
+      const fwd = -Math.sin(this.yaw) * dx + -Math.cos(this.yaw) * dz
+      const right = Math.cos(this.yaw) * dx - Math.sin(this.yaw) * dz
+      return { distance: Math.hypot(dx, dz), angle: Math.atan2(right, fwd) }
+    }
+    if (this.level === 0 && this.vcr && this.nextUnwatched() >= 0) return { label: "vcr", ...angleTo(this.vcr.x, this.vcr.z) }
+    if (this.level === 1) {
+      let best: HudState["secondary"] = null
+      this.cells.forEach((c, i) => {
+        if (this.story.rescued[i] || !this.story.watched[i]) return
+        const a = angleTo(c.x, c.z)
+        if (!best || a.distance < best.distance) best = { label: PEOPLE[i].name.toLowerCase(), ...a }
+      })
+      return best
+    }
+    return null
+  }
+
+  private notebook(): HudState["notebook"] {
+    return PEOPLE.map((p, i) => ({
+      name: this.story.watched[i] ? p.name : `tape ${i + 1}`,
+      code: this.story.watched[i] ? this.story.codes[i] : null,
+      rescued: this.story.rescued[i],
+    }))
   }
 
   // ---------- events ----------
@@ -2642,6 +3072,8 @@ export class BackroomsEngine {
       puzzle: this.puzzle ? structuredClone(this.puzzle) : null,
       level: this.level,
       tv: this.tv ? structuredClone(this.tv) : null,
+      story: structuredClone(this.story),
+      holding: this.holding ? structuredClone(this.holding) : null,
       time: this.playTime,
       distance: this.totalDistance,
     }
@@ -2661,6 +3093,8 @@ export class BackroomsEngine {
     this.collected = new Set(d.pickups)
     this.puzzle = d.puzzle ? structuredClone(d.puzzle) : null
     this.tv = d.tv ? structuredClone(d.tv) : null
+    if (d.story) this.story = structuredClone(d.story)
+    this.holding = d.holding ? structuredClone(d.holding) : null
     if (d.exit) this.spawnExit(d.exit)
     if (this.level === 1) {
       this.phase = d.phase === "final" ? "final" : "explore"
@@ -2738,6 +3172,12 @@ export class BackroomsEngine {
       code: this.level === 0 ? knownDigits(this.code, this.tapes, !!pz?.restored) : [],
       levelName: this.levelDef.name,
       clock: this.clockText(),
+      secondary: this.secondaryTarget(),
+      notebook: this.notebook(),
+      video:
+        this.vcr && this.vcr.playing >= 0 && Math.hypot(this.pos.x - this.vcr.x, this.pos.z - this.vcr.z) < 9
+          ? { tape: this.vcr.playing }
+          : null,
       collectible: this.levelDef.collectible.plural,
       fuses: pz ? { have: this.fusesHave(), total: FUSES_NEEDED, restored: pz.restored } : null,
       prompt: this.prompt,
@@ -2788,6 +3228,8 @@ export class BackroomsEngine {
       this.updatePickups(t)
       this.updatePuzzle(dt, t)
       this.updateTv(dt)
+      this.updateVcr(dt, t)
+      this.updateCells(dt)
       this.updateEvents(dt)
       this.autosaveTimer -= dt
       if (this.autosaveTimer <= 0) this.emitSave()

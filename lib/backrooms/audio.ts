@@ -895,6 +895,25 @@ export class AudioEngine {
     o.stop(now + 0.65)
   }
 
+  /** A voice on a tape, through a small TV speaker: babble band-limited to a cheap cone. */
+  tapeVoice(duration: number, distance = 3) {
+    if (!this.ctx || !this.master) return
+    const ctx = this.ctx
+    const out = ctx.createGain()
+    out.gain.value = 0.55 * Math.max(0.1, 1 - distance / 25)
+    const hp = ctx.createBiquadFilter()
+    hp.type = "highpass"
+    hp.frequency.value = 450
+    const lp = ctx.createBiquadFilter()
+    lp.type = "lowpass"
+    lp.frequency.value = 2600
+    out.connect(hp)
+    hp.connect(lp)
+    lp.connect(this.master)
+    lp.connect(this.reverbSend!)
+    this.babble(out, duration)
+  }
+
   /** Two quick gulps — drinking almond water. */
   drink() {
     if (!this.ctx) return

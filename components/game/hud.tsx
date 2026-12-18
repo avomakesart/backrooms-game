@@ -89,6 +89,18 @@ export function Hud({
           </div>
         )}
         <div className="mt-2 text-amber-100/45">{state?.objective ?? "find the tapes"}</div>
+        {/* notebook: codes from the tapes you've watched */}
+        {state?.notebook.some((n) => n.code || n.rescued) && (
+          <div className="mt-4 border-l border-amber-100/20 pl-2 normal-case tracking-[0.15em]">
+            {state.notebook.map((n, i) => (
+              <div key={i} className={n.rescued ? "text-emerald-200/60 line-through" : "text-amber-100/60"}>
+                <span className="inline-block w-16 uppercase">{n.name}</span>
+                <span className="tracking-[0.35em]">{n.code ?? "????"}</span>
+                {n.rescued && <span className="ml-1 no-underline">✓</span>}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* context prompt */}
@@ -141,6 +153,21 @@ export function Hud({
             <span className="block h-0 w-0 border-x-[4px] border-b-[9px] border-x-transparent border-b-amber-100/80" />
           </div>
           <span className="text-amber-100/45">{Math.round(state.signal.distance)} m</span>
+        </div>
+      )}
+
+      {/* second compass: the VCR / a holding cell you can open */}
+      {state?.secondary && (
+        <div className="pointer-events-none absolute right-5 top-16 z-30 flex items-center gap-3 font-mono text-[11px] uppercase tracking-[0.25em] text-sky-100/60">
+          <div
+            className="flex h-6 w-6 items-center justify-center rounded-full border border-sky-100/30"
+            style={{ transform: `rotate(${state.secondary.angle}rad)` }}
+          >
+            <span className="block h-0 w-0 border-x-[3px] border-b-[7px] border-x-transparent border-b-sky-100/80" />
+          </div>
+          <span>
+            {state.secondary.label} · {Math.round(state.secondary.distance)} m
+          </span>
         </div>
       )}
 

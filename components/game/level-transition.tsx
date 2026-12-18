@@ -43,7 +43,8 @@ export function LevelTransition({ level, onEnter }: LevelTransitionProps) {
         {step >= 2 && (
           <div className="mt-12 flex flex-col items-center gap-4">
             <p className="max-w-sm text-balance text-center text-[11px] uppercase leading-relaxed tracking-[0.25em] text-red-200/45">
-              Find 3 {def.collectible.plural}. Something here learned to talk.
+              Find 3 {def.collectible.plural}. The people from the tapes are locked in down here. Something here learned
+              to talk.
             </p>
             <button
               onClick={onEnter}

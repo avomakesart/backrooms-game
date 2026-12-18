@@ -5,6 +5,8 @@ import { BackroomsEngine, type EngineSettings, type HudState, type RunStats } fr
 import { saveStore, type SaveData } from "@/lib/backrooms/save"
 import type { Difficulty } from "@/lib/backrooms/difficulty"
 import type { LevelId } from "@/lib/backrooms/maze"
+import type { StoryState } from "@/lib/backrooms/story"
+import { VideoWindow } from "./video-window"
 import { Hud } from "./hud"
 import { TouchControls } from "./touch-controls"
 import { PauseOverlay } from "./pause-overlay"
@@ -18,7 +20,7 @@ interface GameCanvasProps {
   difficulty: Difficulty
   /** level for new runs (a save carries its own), and stats carried over from the previous level */
   level: LevelId
-  carry: { time: number; distance: number } | null
+  carry: { time: number; distance: number; story?: StoryState } | null
   onExit: (stats: RunStats) => void
   onDeath: (stats: RunStats) => void
   onQuit: () => void
@@ -182,6 +184,7 @@ export function GameCanvas({
   const handleCrouch = useCallback((v: boolean) => engineRef.current?.setCrouch(v), [])
   const handleFlashlight = useCallback(() => engineRef.current?.toggleFlashlight(), [])
   const handleUse = useCallback(() => engineRef.current?.interact(), [])
+  const getVideoCanvas = useCallback(() => engineRef.current?.getVideoCanvas() ?? null, [])
   const handleKeypadDigit = useCallback((d: number) => engineRef.current?.keypadPress(d), [])
   const handleKeypadBack = useCallback(() => engineRef.current?.keypadBackspace(), [])
   const handleKeypadClose = useCallback(() => engineRef.current?.closeKeypad(), [])
@@ -201,6 +204,8 @@ export function GameCanvas({
         onKeypadBack={handleKeypadBack}
         onKeypadClose={handleKeypadClose}
       />
+
+      {hud?.video && <VideoWindow tape={hud.video.tape} getCanvas={getVideoCanvas} />}
 
       {eventText && (
         <div className="vhs-text pointer-events-none absolute bottom-24 left-1/2 z-30 -translate-x-1/2 font-mono text-sm uppercase tracking-[0.3em] text-amber-100/50">

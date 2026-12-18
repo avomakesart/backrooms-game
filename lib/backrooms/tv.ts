@@ -34,12 +34,16 @@ export function layoutTvs(
   maxSteps: number,
   targets: number[],
   rng: () => number,
+  /** cells to stay out of (e.g. the fuse box's blackout) */
+  avoid: (x: number, z: number) => boolean = () => false,
 ): TvState | null {
   const field = distanceField(origin, maxSteps + 2)
   const cands: { cx: number; cy: number; dx: number; dy: number }[] = []
   for (const [k, d] of field) {
     if (d < minSteps || d > maxSteps) continue
     const [cx, cy] = k.split(",").map(Number)
+    const here = cellToWorld(cx, cy)
+    if (avoid(here.x, here.z)) continue
     for (const [dx, dy] of [
       [1, 0],
       [-1, 0],

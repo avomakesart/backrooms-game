@@ -5,6 +5,7 @@ import dynamic from "next/dynamic"
 import type { EngineSettings, RunStats } from "@/lib/backrooms/engine"
 import { saveStore, type SaveData } from "@/lib/backrooms/save"
 import type { Difficulty } from "@/lib/backrooms/difficulty"
+import type { StoryState } from "@/lib/backrooms/story"
 import type { LevelId } from "@/lib/backrooms/maze"
 import { LAST_LEVEL } from "@/lib/backrooms/levels"
 import { LevelTransition } from "@/components/game/level-transition"
@@ -39,7 +40,7 @@ export default function Page() {
   const [initialSave, setInitialSave] = useState<SaveData | null>(null)
   const [difficulty, setDifficulty] = useState<Difficulty>("normal")
   const [level, setLevel] = useState<LevelId>(0)
-  const [carry, setCarry] = useState<{ time: number; distance: number } | null>(null)
+  const [carry, setCarry] = useState<{ time: number; distance: number; story?: StoryState } | null>(null)
   // read storage after mount so server and client render the same markup
   const [savedRun, setSavedRun] = useState<SaveData | null>(null)
 
@@ -102,7 +103,7 @@ export default function Page() {
             if (s.level < LAST_LEVEL) {
               setLevel((s.level + 1) as LevelId)
               setDifficulty(s.difficulty)
-              setCarry({ time: s.time, distance: s.distance })
+              setCarry({ time: s.time, distance: s.distance, story: s.story })
               setScreen("transition")
             } else {
               setScreen("ending")

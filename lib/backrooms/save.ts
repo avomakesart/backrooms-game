@@ -6,6 +6,7 @@ import { isDifficulty, type Difficulty } from "./difficulty"
 import { isPuzzleState, type PuzzleState } from "./puzzle"
 import { isLevelId } from "./levels"
 import { isTvState, type TvState } from "./tv"
+import { isStoryState, type StoryState } from "./story"
 import type { LevelId } from "./maze"
 
 export const SAVE_VERSION = 1
@@ -34,6 +35,10 @@ export interface SaveData {
   level: LevelId
   /** the broadcast (TV puzzle); null when absent */
   tv: TvState | null
+  /** who's on the tapes, which were watched, who got out — carried across levels */
+  story: StoryState | null
+  /** Level 1 holding cell positions */
+  holding: { x: number; z: number; rot: number }[] | null
 }
 
 export interface SaveStore {
@@ -83,6 +88,12 @@ export function parseSave(raw: unknown): SaveData | null {
     puzzle: isPuzzleState(d.puzzle) ? d.puzzle : null,
     level: isLevelId(d.level) ? d.level : 0,
     tv: isTvState(d.tv) ? d.tv : null,
+    story: isStoryState(d.story) ? d.story : null,
+    holding:
+      Array.isArray(d.holding) &&
+      d.holding.every((h) => h && isFiniteNum(h.x) && isFiniteNum(h.z) && isFiniteNum(h.rot))
+        ? d.holding.slice(0, 3)
+        : null,
     pickups: Array.isArray(d.pickups) ? d.pickups.filter((k): k is string => typeof k === "string").slice(0, 5000) : [],
   }
 }
