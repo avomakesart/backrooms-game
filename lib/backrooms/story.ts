@@ -35,13 +35,13 @@ export interface TapeScript {
 
 export const PEOPLE: TapeScript[] = [
   {
-    name: "Dana",
-    label: "DANA · DAY 3",
+    name: "Jessie",
+    label: "JESSIE · DAY 3",
     look: { skin: "#c99a78", hair: "#2a1a10", shirt: "#3a5a7a", hairStyle: "long" },
     stamp: "NOV.02 1996",
     scenes: [
       { kind: "static", dur: 1.2 },
-      { kind: "face", dur: 4, caption: "if anyone finds this... my name is Dana." },
+      { kind: "face", dur: 4, caption: "if anyone finds this... my name is Jessie." },
       { kind: "hall", dur: 4, caption: "three days. the lights never turn off. the hum never stops." },
       { kind: "face", dur: 4, caption: "there's a level under this one. a warehouse." },
       { kind: "door", dur: 4.5, caption: "they keep us in little rooms down there. you need a keycard." },
@@ -65,13 +65,13 @@ export const PEOPLE: TapeScript[] = [
     ],
   },
   {
-    name: "Hollis",
-    label: "HOLLIS · SURVEY 9",
+    name: "Dave",
+    label: "DAVE · SURVEY 9",
     look: { skin: "#d8b79a", hair: "#8a8478", shirt: "#5a4a2a", hairStyle: "short" },
     stamp: "MAR.30 1995",
     scenes: [
       { kind: "static", dur: 1 },
-      { kind: "dark", dur: 4.5, caption: "Hollis. survey team nine. the rest of the team is gone." },
+      { kind: "dark", dur: 4.5, caption: "Dave. survey team nine. the rest of the team is gone." },
       { kind: "hall", dur: 4, caption: "the tall one only moves when you look away. so don't." },
       { kind: "face", dur: 4.5, caption: "I'm in a cell on the level below. I can hear it outside." },
       { kind: "static", dur: 0.8, caption: "if you're watching this, I'm still" },

@@ -2719,6 +2719,8 @@ export class BackroomsEngine {
       const ledMesh = new THREE.Mesh(new THREE.SphereGeometry(0.014, 8, 8), led)
       ledMesh.position.set(0.7, 1.35, 1.15)
       g.add(ledMesh)
+      // their code scratched into the side of the booth — one digit worn away
+      g.add(this.makeScratchedCode(this.story.codes[i], i))
       // the person, waiting in the dark
       const person = this.makePerson(i)
       person.position.set(0, 0, 0.6)
@@ -2732,6 +2734,71 @@ export class BackroomsEngine {
       this.cells.push({ x: h.x, z: h.z, rot: h.rot, hinge, led, inside, person, light, open: rescued ? 1 : 0, leave: rescued ? 99 : -1 })
       if (rescued) led.color.setRGB(0.1, 3, 0.4)
     })
+  }
+
+  /**
+   * Someone scratched the code into the concrete with a key. One digit is gone,
+   * so without the tape it's a 1-in-10 guess — and wrong guesses are loud.
+   */
+  private makeScratchedCode(code: string, i: number) {
+    const missing = (code.charCodeAt(0) + code.charCodeAt(3) + i) % 4
+    const c = this.canvas(512, 192)
+    const ctx = c.ctx
+    ctx.lineCap = "round"
+    // jittery multi-pass strokes read as scratches rather than paint
+    const scratch = (pts: [number, number][]) => {
+      // dark groove with a pale lip, readable lit or unlit
+      for (let pass = 0; pass < 3; pass++) {
+        ctx.strokeStyle = pass === 2 ? "rgba(230,226,212,0.35)" : `rgba(18,17,15,${0.55 + pass * 0.2})`
+        ctx.lineWidth = 5 - pass * 1.5
+        ctx.beginPath()
+        pts.forEach(([x, y], k) => {
+          const jx = x + (Math.random() - 0.5) * 3
+          const jy = y + (Math.random() - 0.5) * 3
+          if (k === 0) ctx.moveTo(jx, jy)
+          else ctx.lineTo(jx, jy)
+        })
+        ctx.stroke()
+      }
+    }
+    ctx.font = "bold 92px monospace"
+    ctx.textBaseline = "middle"
+    code.split("").forEach((d, k) => {
+      const x = 40 + k * 112
+      if (k === missing) {
+        // gouged out
+        for (let n = 0; n < 9; n++) scratch([[x - 4 + n * 7, 60], [x + 18 + n * 6, 140]])
+        scratch([[x - 6, 85], [x + 70, 105]])
+        return
+      }
+      // the digit itself, traced a few times like someone went over it
+      for (let pass = 0; pass < 3; pass++) {
+        ctx.fillStyle = `rgba(18,17,15,${0.35 + pass * 0.2})`
+        ctx.fillText(d, x + (Math.random() - 0.5) * 4, 100 + (Math.random() - 0.5) * 4)
+      }
+      ctx.fillStyle = "rgba(230,226,212,0.3)"
+      ctx.fillText(d, x - 2, 98)
+    })
+    // tally marks underneath — days waited
+    for (let n = 0; n < 9; n++) scratch([[60 + n * 14, 165], [62 + n * 14, 188]])
+    scratch([[50, 182], [190, 168]])
+    const tex = new THREE.CanvasTexture(c.c)
+    tex.colorSpace = THREE.SRGBColorSpace
+    const mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.2, 0.45),
+      new THREE.MeshStandardMaterial({
+        map: tex,
+        transparent: true,
+        depthWrite: false,
+        roughness: 0.9,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+      }),
+    )
+    // on the booth's right-hand side wall, at eye height
+    mesh.position.set(1.102, 1.45, 0.1)
+    mesh.rotation.y = Math.PI / 2
+    return mesh
   }
 
   private makePerson(i: number) {
@@ -2954,7 +3021,7 @@ export class BackroomsEngine {
     }
     // dying batteries stutter
     const lowFlicker = this.battery < 0.15 && Math.sin(this.playTime * 30) > 0.6 ? 0.2 : 1
-    this.flashlight.intensity = this.flashlightOn ? 55 * lowFlicker : 0
+    this.flashlight.intensity = this.flashlightOn ? 34 * lowFlicker : 0
 
     const targetEye = this.crouching ? 1.0 : 1.6
     this.eyeHeight += (targetEye - this.eyeHeight) * Math.min(1, dt * 8)
